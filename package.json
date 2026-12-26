@@ -1,0 +1,15 @@
+{
+  "name": "slack-mcp",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "check": "tsc --strict --noEmit --skipLibCheck --module preserve --target esnext executor-app/index.ts intake/index.ts",
+    "start": "bun intake/index.ts"
+  },
+  "devDependencies": {
+    "@types/bun": "1.2.17",
+    "typescript": "5.8.3",
+    "apps": "0.0.1-beta.143"
+  }
+}

@@ -1,0 +1,13 @@
+node_modules/
+.DS_Store
+.env*
+*.sqlite*
+*.db*
+token
+config.json
+*.pem
+*.key
+
+*.log
+*.bak
+.local/

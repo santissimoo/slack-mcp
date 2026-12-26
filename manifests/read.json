@@ -1,0 +1,8 @@
+{
+  "display_information": { "name": "Local Slack reader" },
+  "oauth_config": { "scopes": { "user": ["channels:read", "channels:history"] } },
+  "settings": {
+    "socket_mode_enabled": true,
+    "event_subscriptions": { "user_events": ["message.channels"] }
+  }
+}
