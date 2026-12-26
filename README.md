@@ -32,6 +32,9 @@ WebSocket, so Slack needs no public endpoint on your machine.
 **Read access follows the Slack user token.** Reads can run without an approval
 prompt. The watch allowlist applies only to event delivery. Start with public
 channel access. Add only the user scopes you need and reinstall the Slack app.
+To include private channels in `channels.find`, grant `groups:read` and pass
+`{"name":"general","includePrivate":true}`. Reading their messages also
+requires `groups:history`.
 
 | Optional feature | User scopes | Additional user event for watches |
 | --- | --- | --- |

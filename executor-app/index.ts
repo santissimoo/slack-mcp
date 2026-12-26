@@ -169,28 +169,27 @@ const Message = object({
   files: array(MessageFile),
 });
 
-const conversationTypes = "public_channel,private_channel,mpim,im";
-
 const findChannels = query(
   {
     description:
-      "Find Slack conversations the signed-in user can see by name fragment, e.g. 'general'. Returns channel IDs for other tools.",
+      "Find public Slack channels by name fragment, e.g. 'general'. Set includePrivate to also search accessible private channels (requires groups:read). Returns channel IDs for other tools.",
     input: object({
       name: string({ minLength: 1 }),
       includeArchived: boolean().default(false),
+      includePrivate: boolean().default(false),
       onlyMember: boolean().default(false),
     }),
     output: array(
       object({ id: string(), name: string(), isPrivate: boolean(), isMember: boolean(), isArchived: boolean() }),
     ),
   },
-  async (ctx: Context, { name, includeArchived, onlyMember }) => {
+  async (ctx: Context, { name, includeArchived, includePrivate, onlyMember }) => {
     const wanted = name.replace(/^#/, "").toLowerCase();
     const matches: { id: string; name: string; isPrivate: boolean; isMember: boolean; isArchived: boolean }[] = [];
     let cursor: string | undefined;
     for (let page = 0; page < 20; page++) {
       const body = await callSlack(ctx, onlyMember ? "users.conversations" : "conversations.list", {
-        types: "public_channel,private_channel",
+        types: includePrivate ? "public_channel,private_channel" : "public_channel",
         exclude_archived: !includeArchived,
         limit: 1000,
         cursor,
