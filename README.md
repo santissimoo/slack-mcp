@@ -180,16 +180,27 @@ and run the listener on the same machine as Executor.
 
 The public build always requests mutation approvals and uses the loopback
 listener. An existing managed installation can stage a separate copy with
-`bun run build:personal <private-assets-directory>` after building. The
-directory must contain its existing `migrations/` SQL files and
-`skills/tools/SKILL.md`. Pipe trusted, non-secret JSON settings on stdin
+`bun run build:personal <private-assets-directory> <private-guide-path>`
+after building. Stage both inputs outside Git in a private directory.
+
+1. Use Executor management's `apps.source` for the installed Slack app.
+   Stage its `index.ts` and `migrations/` there. The build reads literal
+   tool descriptions and copies the migrations without executing the old app.
+2. Fetch the guide separately with Executor
+   `skills({app: "slack", name: "tools"})`. Save the returned `content`
+   verbatim, including its front matter, as the private guide file. It is
+   absent from the source export. The build validates the guide before
+   staging and uses its body for the private router instructions.
+
+Pipe trusted, non-secret JSON settings on stdin
 with `signatureOwner`, an HTTPS `watchesUrl` ending in `/watches`, and
 optional `issueBase` and `issuePrefixes` for issue links. Never include
 access tokens or webhook credentials. The command creates a private staging
 directory under the user's data directory, outside Git.
 
 That profile preserves the existing Slack user and optional bot accounts,
-the host's mutation approval policy, private channel discovery, and
+the host's mutation approval policy, private channel discovery, approved
+posts to user IDs and channel names, authorized broadcast mentions, and
 DM-by-user and webhook watches. Only use it with the existing trusted
 intake and approval policies. The managed intake owns validation of
 destinations, DM resolution, thread routing and delivery state. The public

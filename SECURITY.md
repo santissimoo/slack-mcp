@@ -51,7 +51,11 @@ and revoke it separately on removal. Recovery verifies the user and team
 before reading and refuses redirects.
 
 Recovery reads at most four pages per target per pass and rotates through
-up to ten threads alongside subscribed channels. It can see nonmatching
+up to ten threads alongside subscribed channels. It remembers each
+target's latest timestamp in memory after every page has been read and
+the matching events have been committed. Interrupted scans resume from
+their cursor. A restart or an earlier subscription can reread history,
+with the queue deduplicating matches. Recovery can see nonmatching
 messages in those conversations. Only matches are queued, subject to the
 same sender and text controls as live events. Slack rate limits, missing
 history access and unavailable older pages can leave gaps. Check history

@@ -31,16 +31,24 @@ priv fn recovery_plan(data: std.json.Value) -> std.json.Value fails { Refusal } 
         previous = t.key.clone()
         keys.push(.Str(t.key.clone()))
         let saved = field(state, t.key)
+        let same = string(saved, "since") == t.since
+        let committed = string(saved, "highWater")
+        let oldest = if same && timestamp(committed) && std.text.cmp(committed, t.since) == .Greater {
+            committed
+        } else { t.since.clone() }
         let params = std.json.object()
         params.push("channel", .Str(t.channel.clone()))
-        params.push("oldest", .Str(t.since.clone()))
+        params.push("oldest", .Str(oldest.clone()))
         params.push("limit", .Str("100"))
         if !t.thread.is_empty() { params.push("ts", .Str(t.thread.clone())) }
-        if string(saved, "since") == t.since && !string(saved, "cursor").is_empty() {
+        let resume = same && !string(saved, "cursor").is_empty()
+        if resume {
             params.push("cursor", field(saved, "cursor"))
         }
         let read = std.json.object()
         read.push("key", .Str(t.key.clone()))
+        read.push("since", .Str(t.since.clone()))
+        read.push("pending", if resume { field(saved, "pending") } else { .Str(oldest) })
         read.push("params", params.finish())
         read.push("last", std.json.Value.from_u64(number(saved, "last")))
         read.push("pages", std.json.Value.from_u64(4))
@@ -89,7 +97,14 @@ priv fn recovery_page(data: std.json.Value) -> std.json.Value fails { Refusal } 
     let body = field(data, "body")
     let .List { items } = field(body, "messages") else { fail Refusal { message: "Missing recovery messages" } }
     let messages: Vec<std.json.Value> = []
+    let pending = string(data, "pending")
     for m in items.view_of() {
+        let ts = string(m, "ts")
+        if timestamp(ts) && std.text.cmp(ts, pending) == .Greater &&
+            (!has(m, "channel") || field(m, "channel") == field(params, "channel")) &&
+            (!has(params, "ts") || field(m, "thread_ts") == field(params, "ts")) {
+            pending = ts
+        }
         let event = recovered_message(m, params)
         if !event.is_null() { messages.push(move event) }
     }
@@ -97,6 +112,9 @@ priv fn recovery_page(data: std.json.Value) -> std.json.Value fails { Refusal } 
     require(!flag(body, "has_more") || !cursor.is_empty(), "Missing recovery cursor")?
     let page = std.json.object()
     page.push("messages", list(messages))
+    page.push("pending", .Str(pending.clone()))
+    // A partial scan can be newest-first. Commit its maximum only on the final page.
+    page.push("highWater", if cursor.is_empty() { .Str(pending) } else { field(params, "oldest") })
     page.push("cursor", .Str(cursor))
     page.finish()
 }
