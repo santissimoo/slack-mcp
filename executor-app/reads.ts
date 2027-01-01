@@ -1,6 +1,6 @@
 import type { JsonObject } from "apps";
 import { core } from "./core";
-import { callSlack, SlackApiError, boundedSignal, rejectRedirect, type SlackContext } from "./index";
+import { callSlack, SlackApiError, boundedSignal, rejectRedirect, type SlackContext } from "./transport";
 
 type Params = Parameters<typeof callSlack>[2];
 type Request = { method: string; params: Params; httpMethod?: "GET" | "POST"; allowError?: string };

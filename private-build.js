@@ -48,7 +48,7 @@ for (const name of migrations)
   await writeFile(join(dir, "migrations", name), await readFile(join(assets, "migrations", name)));
 await mkdir(join(dir, "skills", "tools"), { recursive: true });
 await writeFile(join(dir, "skills", "tools", "SKILL.md"), guide);
-const files = ["blood.generated.js", "blood.generated.d.ts", "index.ts", "reads.ts", "core.ts", "package.json"];
+const files = ["blood.generated.js", "blood.generated.d.ts", "index.ts", "reads.ts", "transport.ts", "core.ts", "package.json"];
 for (const name of files) await cp(join("executor-app", name), join(dir, name));
 const type = (await readFile("executor-app/profile.ts", "utf8")).split("export const profile:")[0];
 const profile = JSON.stringify({ signatureOwner, watchesUrl, issueBase, issuePrefixes, descriptions, instructions });

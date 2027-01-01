@@ -1,10 +1,24 @@
 # Security and privacy
 
 Use a dedicated, single-user Slack app. Restrict scopes in Slack and tool
-access in Executor. Slack user credentials can read everything their grant
-allows, including private conversations when enabled. All writes request
-Executor approval. Preview the exact destination and text. Treat files,
+access in your client. Slack user credentials can read everything their grant
+allows, including private conversations when enabled. The public Executor app requests
+approval for every write. Preview the exact destination and text. Treat files,
 URLs, names and message bodies as untrusted input.
+
+## Standalone stdio
+
+Previews run locally without a token. Only an explicit `--read-config` path
+enables Slack reads. Use a dedicated read-only user token in a private file
+outside the checkout. The stdio process reads it once at startup. It sends
+the token only to Slack for account verification, history and thread reads,
+and refuses redirects. It never connects to the watch service.
+
+Anyone using the client can read messages and attachment metadata in the
+listed conversations without a separate prompt. The client and its model
+provider may retain results. The allowlist limits this adapter only. Anyone
+with access to the file can use all of the token's grants directly. To stop
+access, quit the process, remove the file and revoke the token in Slack.
 
 ## Local trust
 

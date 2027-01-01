@@ -5,6 +5,7 @@ node_modules/
 *.db*
 token
 config.json
+read-config.json
 *.pem
 *.key
 

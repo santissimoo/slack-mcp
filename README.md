@@ -1,21 +1,24 @@
 # Slack MCP
 
-Connect an MCP client to Slack through [Executor](https://executor.sh).
-Read conversations, search, work with files, post signed messages and receive
-replies in [T3 Code](https://github.com/pingdotgg/t3code).
+Choose **one connection per MCP client**.
 
-The [Executor app](executor-app) provides the tools. The optional [intake
-service](intake) receives Slack Socket Mode events, queues matching messages
-in SQLite and delivers them to preconfigured T3 webhooks. It opens an outbound
-WebSocket, so Slack needs no public endpoint on your machine.
+- [Standalone stdio](#standalone-stdio) previews signed messages offline
+  and optionally reads selected Slack conversations.
+- [Executor](#connect-through-executor) provides the full tool set, including
+  search, file transfers, approved mutations and watches.
+
+The optional [intake service](intake) receives Slack Socket Mode events for
+Executor watches, queues matching messages in SQLite and delivers them to
+preconfigured [T3 Code](https://github.com/pingdotgg/t3code) webhooks. It
+opens an outbound WebSocket, so Slack needs no public endpoint on your machine.
 
 ## Build
 
 The Blood package owns Slack request planning, response conversion, message
 signatures, dry runs, watch policies, matching, recovery and delivery decisions.
-The Executor adapter holds provider handles and performs network I/O. The Bun
-listener supplies WebSockets, timers, file permissions and SQLite transactions.
-Both use the same compiled code with a fresh heap per call.
+The stdio and Executor adapters share Slack read handlers and HTTP transport.
+The Bun listener supplies WebSockets, timers, file permissions and SQLite transactions.
+All three use the same compiled code with a fresh heap per call.
 
 Install Blood 0.0.30 in `~/.blood/toolchains/v0.0.30`, Bun 1.4.4, Node.js,
 Clang 18+ and `wasm-ld`. For a versioned linker, set `BLOOD_WASM_LD` to its
@@ -31,12 +34,73 @@ bun run build
 ```
 
 The build converts Blood's freestanding WebAssembly into a static JavaScript
-module for Executor using pinned Binaryen. Rebuild after changing Blood code
+module using pinned Binaryen. Rebuild after changing Blood code
 and keep the generated `executor-app/blood.generated.js` with the app. It is
-ignored by Git and required by both adapters. Building never deploys or
+ignored by Git and required by all three entry points. Building never deploys or
 starts the listener.
 
-## Connect Slack
+## Standalone stdio
+
+After building, use `bun /absolute/path/to/slack-mcp/standalone/index.ts` as
+the client's stdio command, or run `bun run stdio` from this checkout.
+Each process serves one client over stdin and stdout. It opens no listening
+port and needs neither Executor nor the intake service.
+
+By default the only tool is `slack_preview_message`. It signs text locally
+using the public message policy. It accepts a conversation ID, text, coding
+tool name and optional `threadTs`. It always forces a dry run. Try this
+offline from the repository root without providing any credentials.
+
+```sh
+bun standalone/index.ts <<'EOF'
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"example","version":"1"}}}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+{"jsonrpc":"2.0","id":2,"method":"tools/list"}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"slack_preview_message","arguments":{"channel":"C123","text":"Fixture","agent":"Codex"}}}
+EOF
+```
+
+Look for the negotiated protocol in response 1 and the preview tool in
+response 2. Response 3 contains JSON text with `"posted":false` and
+`Fixture\n— Codex, AI agent`. Notifications have no response.
+
+### Opt in to Slack reads
+
+1. Use a dedicated Slack app with the [read manifest](manifests/read.json).
+   Install it in one workspace. Obtain the workspace ID, your member ID and
+   the exact conversation IDs to share. Add only necessary history scopes
+   for other conversation types. No Socket Mode connection is needed.
+2. Create a private directory outside the checkout (mode `0700`) and a file
+   named `read-config.json` inside it (mode `0600`). Both must belong to your
+   account. Fill in the file locally, including the Slack user OAuth token.
+   Never put the token in the client command, chat or a tool call.
+
+   ```json
+   {
+     "teamId": "T123",
+     "userId": "U123",
+     "channels": ["C123"],
+     "userToken": "<Slack user OAuth token>"
+   }
+   ```
+
+3. Append `--read-config /absolute/private/path/read-config.json` to the
+   stdio command. Restart the client process after changing the file.
+   Call `slack_who_am_i` with `{}` to verify the configured account.
+
+The server checks both IDs against Slack before each read. It allows only
+the listed conversations (up to 100). Use `slack_channel_history` with
+`{"channel":"C123","limit":10}` or `slack_channel_thread` with
+`{"channel":"C123","threadTs":"1730000000.123456"}`. Each returns one page
+of messages, including file metadata when present. The default limit is
+15, the maximum is 50, and Slack may return fewer.
+
+Standalone exposes no search, file transfers, writes, scheduling or watches.
+Use the Executor connection for those features.
+
+## Connect through Executor
+
+Use the [Executor app](executor-app) with [Executor](https://executor.sh).
 
 1. Create a private Slack app in [Your Apps](https://api.slack.com/apps) from
    the [read manifest](manifests/read.json) or the [posting manifest](manifests/post.json).
@@ -178,7 +242,7 @@ and run the listener on the same machine as Executor.
 
 ## Existing private installations
 
-The public build always requests mutation approvals and uses the loopback
+The public Executor app always requests mutation approvals and uses the loopback
 listener. An existing managed installation can stage a separate copy with
 `bun run build:personal <private-assets-directory> <private-guide-path>`
 after building. Stage both inputs outside Git in a private directory.
