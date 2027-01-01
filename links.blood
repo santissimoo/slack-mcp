@@ -1,0 +1,47 @@
+namespace slack
+
+priv fn link_issues(text: str, data: std.json.Value) -> str {
+    let base = string(data, "issueBase")
+    if !flag(data, "personal") || !base.starts_with("https://") { return text.clone() }
+    let .List { items } = field(data, "issuePrefixes") else { return text.clone() }
+    let linked = ""
+    let end: u64 = 0
+    let cursor: u64 = 0
+    for (i, c) in text.char_indices() {
+        if i < end { continue }
+        if c == '`' || c == '<' {
+            let delim = if c == '<' { ">" } else if text.matches_at(i, "```") { "```" } else { "`" }
+            let stop = text.find_from(delim, i + delim.len()) ?? text.len()
+            if stop < text.len() && (delim.len() > 1 || !text[i..stop].contains("\n")) {
+                end = stop + delim.len()
+                continue
+            }
+        }
+        if text.matches_at(i, "https://") || text.matches_at(i, "http://") {
+            end = i
+            while end < text.len() {
+                let next = std.text.decode_char(text, end)
+                if js_space(next.c) { break }
+                end += next.len
+            }
+            continue
+        }
+        if i > 0 && word_byte(text.byte(i - 1)) { continue }
+        for item in items.view_of() {
+            let prefix = item.as_str() ?? ""
+            if prefix.is_empty() || !text.matches_at(i, "$prefix-") { continue }
+            let start = i + prefix.len() + 1
+            let pos = start
+            while pos < text.len() && std.text.is_ascii_digit(text.byte(pos)) { pos += 1 }
+            if pos == start || (pos < text.len() && word_byte(text.byte(pos))) { continue }
+            let id = text[i..pos]
+            linked.push(text[cursor..i])
+            linked.push("<$base$id|$id>")
+            cursor = pos
+            end = pos
+            break
+        }
+    }
+    linked.push(text[cursor..text.len()])
+    linked
+}

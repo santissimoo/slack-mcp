@@ -15,6 +15,8 @@ export type Settings = {
   teamId: string;
   userId: string;
   appToken: string;
+  includeOwnMessages?: boolean;
+  recoveryToken?: string;
   token: string;
   routes: Route[];
 };
@@ -40,6 +42,8 @@ export function settings(): Settings {
       !/^[UW][A-Z0-9]+$/.test(userId) ||
       !/^[a-f0-9]{64}$/.test(token) ||
       !appToken.startsWith("xapp-") ||
+      (config.includeOwnMessages !== undefined && typeof config.includeOwnMessages !== "boolean") ||
+      (config.recoveryToken !== undefined && !/^xoxp-[^\s]+$/.test(config.recoveryToken)) ||
       !Array.isArray(routes) ||
       !routes.length
     )

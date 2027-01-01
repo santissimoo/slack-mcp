@@ -1,4 +1,3 @@
-import { always } from "apps/operations/approval";
 import {
   array,
   bearer,
@@ -17,6 +16,34 @@ import {
   type MutationContext,
   type QueryContext,
 } from "apps";
+import { core } from "./core";
+import { profile, approval } from "./profile";
+import {
+  findChannelsHandler,
+  readHistoryHandler,
+  readThreadHandler,
+  searchMessagesHandler,
+  findUsersHandler,
+  getUsersHandler,
+  getPresenceHandler,
+  channelInfoHandler,
+  dmChannelHandler,
+  whoAmIHandler,
+  listScheduledMessagesHandler,
+  confirmShare,
+  downloadHandler,
+  grantedScopes,
+} from "./reads";
+
+export { downloadHandler, grantedScopes };
+
+export function rejectRedirect(response: Response) {
+  if (response.status >= 300 && response.status < 400) throw new Error("Unexpected HTTP redirect.");
+}
+
+function checkIdentity({ user_id, team_id }: Record<string, unknown>) {
+  core<boolean>("identity", { user_id, team_id });
+}
 
 const slack = defineProvider({
   name: "Slack",
@@ -31,12 +58,14 @@ const slack = defineProvider({
   async health({ account, fetch, signal }) {
     const response = await fetch("https://slack.com/api/auth.test", {
       method: "POST",
-      redirect: "error",
+      redirect: "manual",
       signal,
       headers: account.headers(),
     });
+    rejectRedirect(response);
     const identity = (await response.json()) as Record<string, unknown>;
     if (identity.ok !== true) throw new Error(`Slack refused the token: ${String(identity.error)}.`);
+    checkIdentity(identity);
     return {
       accountInfo: {
         externalId: String(identity.user_id),
@@ -58,11 +87,40 @@ const intake = defineProvider({
     }),
   },
 });
-const requirements = { user: { accounts: { slack, intake: intake.many() } } };
+const slackBot = defineProvider({
+  name: "Slack bot",
+  hosts: ["slack.com"],
+  auth: {
+    botToken: secrets({
+      label: "Bot User OAuth Token (xoxb-)",
+      fields: object({ token: string({ minLength: 1 }) }),
+      request: ({ token }) => bearer(token),
+    }),
+  },
+  async health({ account, fetch, signal }) {
+    const res = await fetch("https://slack.com/api/auth.test", {
+      method: "POST", redirect: "manual", headers: account.headers(), signal,
+    });
+    rejectRedirect(res);
+    const identity = (await res.json()) as Record<string, unknown>;
+    if (identity.ok !== true || typeof identity.bot_id !== "string") throw Error("Expected a valid Slack bot account.");
+    checkIdentity(identity);
+    return { accountInfo: {
+      externalId: String(identity.user_id), username: String(identity.user),
+      displayName: `${String(identity.user)} @ ${String(identity.team)}`,
+    } };
+  },
+});
+const publicAccounts = { slack, intake: intake.many() };
+const personalAccounts = { slack, slackBot: slackBot.many() };
+type Accounts = typeof publicAccounts | typeof personalAccounts;
+const requirements: { user: { accounts: Accounts } } = {
+  user: { accounts: profile === null ? publicAccounts : personalAccounts },
+};
 type Context = QueryContext<typeof requirements>;
 type SlackParams = Record<string, string | number | boolean | undefined>;
 
-class SlackApiError extends Error {
+export class SlackApiError extends Error {
   constructor(
     message: string,
     readonly code?: string,
@@ -71,15 +129,15 @@ class SlackApiError extends Error {
   }
 }
 
-type SlackContext = Pick<Context, "fetch" | "signal" | "user">;
+export type SlackContext = Pick<Context, "fetch" | "signal" | "user">;
 
 // Bound network calls across system sleep and connection loss.
 const requestTimeoutMs = 20_000;
-const boundedSignal = (signal: AbortSignal | undefined) =>
+export const boundedSignal = (signal: AbortSignal | undefined) =>
   AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(requestTimeoutMs)]);
 
 // FORM posts urlencoded fields: files.* methods read array arguments such as `files` only as JSON strings in a form body.
-async function callSlack(
+export async function callSlack(
   ctx: SlackContext,
   method: string,
   params: SlackParams,
@@ -94,25 +152,26 @@ async function callSlack(
   const response =
     httpMethod === "GET"
       ? await ctx.fetch(`${url}?${encoded}`, {
-          redirect: "error",
+          redirect: "manual",
           signal: boundedSignal(ctx.signal),
           headers: ctx.user.accounts.slack.headers(),
         })
       : httpMethod === "FORM"
         ? await ctx.fetch(url, {
             method: "POST",
-            redirect: "error",
+            redirect: "manual",
             signal: boundedSignal(ctx.signal),
             headers: { ...ctx.user.accounts.slack.headers(), "content-type": "application/x-www-form-urlencoded" },
             body: encoded.toString(),
           })
         : await ctx.fetch(url, {
             method: "POST",
-            redirect: "error",
+            redirect: "manual",
             signal: boundedSignal(ctx.signal),
             headers: { ...ctx.user.accounts.slack.headers(), "content-type": "application/json; charset=utf-8" },
             body: JSON.stringify(Object.fromEntries(definedParams)),
           });
+  rejectRedirect(response);
   if (response.status === 429)
     throw new SlackApiError(
       `Slack rate limited ${method}; retry after ${response.headers.get("retry-after") ?? "a few"} seconds.`,
@@ -125,37 +184,6 @@ async function callSlack(
   }
   return body;
 }
-
-type SlackFile = { id?: string; name?: string; title?: string; mimetype?: string; permalink?: string };
-
-type SlackMessage = {
-  ts?: string;
-  thread_ts?: string;
-  user?: string;
-  bot_id?: string;
-  username?: string;
-  text?: string;
-  reply_count?: number;
-  subtype?: string;
-  files?: SlackFile[];
-};
-
-const compactFile = (file: SlackFile) => ({
-  id: file.id ?? "",
-  name: file.name ?? file.title ?? null,
-  mimetype: file.mimetype ?? null,
-  permalink: file.permalink ?? null,
-});
-
-const compactMessage = (message: SlackMessage) => ({
-  ts: message.ts ?? "",
-  threadTs: message.thread_ts ?? null,
-  user: message.user ?? message.bot_id ?? message.username ?? null,
-  text: message.text ?? "",
-  replyCount: message.reply_count ?? 0,
-  subtype: message.subtype ?? null,
-  files: (message.files ?? []).map(compactFile),
-});
 
 const MessageFile = object({ id: string(), name: json(), mimetype: json(), permalink: json() });
 
@@ -171,47 +199,19 @@ const Message = object({
 
 const findChannels = query(
   {
-    description:
+    description: profile ? "Find public and private channels visible to the signed-in user." :
       "Find public Slack channels by name fragment, e.g. 'general'. Set includePrivate to also search accessible private channels (requires groups:read). Returns channel IDs for other tools.",
     input: object({
       name: string({ minLength: 1 }),
       includeArchived: boolean().default(false),
-      includePrivate: boolean().default(false),
+      ...(profile ? {} : { includePrivate: boolean().default(false) }),
       onlyMember: boolean().default(false),
     }),
     output: array(
       object({ id: string(), name: string(), isPrivate: boolean(), isMember: boolean(), isArchived: boolean() }),
     ),
   },
-  async (ctx: Context, { name, includeArchived, includePrivate, onlyMember }) => {
-    const wanted = name.replace(/^#/, "").toLowerCase();
-    const matches: { id: string; name: string; isPrivate: boolean; isMember: boolean; isArchived: boolean }[] = [];
-    let cursor: string | undefined;
-    for (let page = 0; page < 20; page++) {
-      const body = await callSlack(ctx, onlyMember ? "users.conversations" : "conversations.list", {
-        types: includePrivate ? "public_channel,private_channel" : "public_channel",
-        exclude_archived: !includeArchived,
-        limit: 1000,
-        cursor,
-      });
-      for (const channel of (body.channels ?? []) as Record<string, unknown>[]) {
-        const channelName = String(channel.name ?? "");
-        if (!channelName.toLowerCase().includes(wanted)) continue;
-        matches.push({
-          id: String(channel.id),
-          name: channelName,
-          isPrivate: channel.is_private === true,
-          isMember: channel.is_member === true || onlyMember,
-          isArchived: channel.is_archived === true,
-        });
-      }
-      cursor =
-        ((body.response_metadata as Record<string, unknown> | undefined)?.next_cursor as string | undefined) ||
-        undefined;
-      if (!cursor) break;
-    }
-    return matches.sort((a, b) => (a.name === wanted ? -1 : b.name === wanted ? 1 : a.name.localeCompare(b.name)));
-  },
+  (ctx: Context, input) => findChannelsHandler(ctx, { ...input, includePrivate: profile !== null || input.includePrivate === true }),
 );
 
 const readHistory = query(
@@ -227,20 +227,7 @@ const readHistory = query(
     }),
     output: object({ messages: array(Message), nextCursor: json() }),
   },
-  async (ctx: Context, { channel, limit, oldest, latest, cursor }) => {
-    const body = await callSlack(ctx, "conversations.history", {
-      channel,
-      limit: Math.min(Math.max(limit, 1), 200),
-      oldest,
-      latest,
-      cursor,
-    });
-    return {
-      messages: ((body.messages ?? []) as SlackMessage[]).map(compactMessage),
-      nextCursor:
-        ((body.response_metadata as Record<string, unknown> | undefined)?.next_cursor as string | undefined) || null,
-    };
-  },
+  (ctx: Context, input) => readHistoryHandler(ctx, input),
 );
 
 const readThread = query(
@@ -254,14 +241,7 @@ const readThread = query(
     }),
     output: object({ messages: array(Message) }),
   },
-  async (ctx: Context, { channel, threadTs, limit }) => {
-    const body = await callSlack(ctx, "conversations.replies", {
-      channel,
-      ts: threadTs,
-      limit: Math.min(Math.max(limit, 1), 200),
-    });
-    return { messages: ((body.messages ?? []) as SlackMessage[]).map(compactMessage) };
-  },
+  (ctx: Context, input) => readThreadHandler(ctx, input),
 );
 
 const searchMessages = query(
@@ -270,25 +250,7 @@ const searchMessages = query(
     input: object({ query: string({ minLength: 1 }), count: number().default(20), page: number().default(1) }),
     output: array(object({ channel: json(), ts: string(), user: json(), text: string(), permalink: json() })),
   },
-  async (ctx: Context, { query: searchQuery, count, page }) => {
-    const body = await callSlack(ctx, "search.messages", {
-      query: searchQuery,
-      count: Math.min(Math.max(count, 1), 100),
-      page,
-      sort: "timestamp",
-    });
-    const matches = ((body.messages as Record<string, unknown> | undefined)?.matches ?? []) as Record<
-      string,
-      unknown
-    >[];
-    return matches.map((match) => ({
-      channel: ((match.channel as Record<string, unknown> | undefined)?.name as string | undefined) ?? null,
-      ts: String(match.ts ?? ""),
-      user: (match.username as string | undefined) ?? (match.user as string | undefined) ?? null,
-      text: String(match.text ?? ""),
-      permalink: (match.permalink as string | undefined) ?? null,
-    }));
-  },
+  (ctx: Context, input) => searchMessagesHandler(ctx, input),
 );
 
 const SlackUser = object({
@@ -301,19 +263,6 @@ const SlackUser = object({
   deleted: boolean(),
 });
 
-const toSlackUser = (user: Record<string, unknown>) => {
-  const profile = (user.profile ?? {}) as Record<string, unknown>;
-  return {
-    id: String(user.id),
-    handle: String(user.name ?? ""),
-    realName: (profile.real_name as string | undefined) ?? null,
-    displayName: (profile.display_name as string | undefined) || null,
-    email: (profile.email as string | undefined) ?? null,
-    isBot: user.is_bot === true,
-    deleted: user.deleted === true,
-  };
-};
-
 const findUsers = query(
   {
     description:
@@ -321,27 +270,7 @@ const findUsers = query(
     input: object({ name: string({ minLength: 1 }), includeBots: boolean().default(false) }),
     output: array(SlackUser),
   },
-  async (ctx: Context, { name, includeBots }) => {
-    const wanted = name.replace(/^@/, "").toLowerCase();
-    const matches: ReturnType<typeof toSlackUser>[] = [];
-    let cursor: string | undefined;
-    for (let page = 0; page < 20; page++) {
-      const body = await callSlack(ctx, "users.list", { limit: 500, cursor });
-      for (const member of ((body.members ?? []) as Record<string, unknown>[]).map(toSlackUser)) {
-        if (member.deleted || (member.isBot && !includeBots)) continue;
-        const haystack = [member.handle, member.realName, member.displayName, member.email]
-          .filter(Boolean)
-          .join(" ")
-          .toLowerCase();
-        if (haystack.includes(wanted)) matches.push(member);
-      }
-      cursor =
-        ((body.response_metadata as Record<string, unknown> | undefined)?.next_cursor as string | undefined) ||
-        undefined;
-      if (!cursor) break;
-    }
-    return matches;
-  },
+  (ctx: Context, input) => findUsersHandler(ctx, input),
 );
 
 const getUsers = query(
@@ -350,14 +279,7 @@ const getUsers = query(
     input: object({ ids: array(string({ minLength: 1 })) }),
     output: array(SlackUser),
   },
-  async (ctx: Context, { ids }) =>
-    Promise.all(
-      ids
-        .slice(0, 50)
-        .map(async (id) =>
-          toSlackUser((await callSlack(ctx, "users.info", { user: id })).user as Record<string, unknown>),
-        ),
-    ),
+  (ctx: Context, input) => getUsersHandler(ctx, input),
 );
 
 const getPresence = query(
@@ -366,13 +288,7 @@ const getPresence = query(
     input: object({ ids: array(string({ minLength: 1 })) }),
     output: array(object({ id: string(), presence: string() })),
   },
-  async (ctx: Context, { ids }) =>
-    Promise.all(
-      ids.slice(0, 50).map(async (id) => ({
-        id,
-        presence: String((await callSlack(ctx, "users.getPresence", { user: id })).presence),
-      })),
-    ),
+  (ctx: Context, input) => getPresenceHandler(ctx, input),
 );
 
 const channelInfo = query(
@@ -382,18 +298,7 @@ const channelInfo = query(
     input: object({ channel: string({ minLength: 1 }) }),
     output: object({ isMember: boolean(), isGroupDm: boolean() }),
   },
-  async (ctx: Context, { channel }) => {
-    const body = await callSlack(ctx, "conversations.info", { channel }).catch((error: unknown) => {
-      if (error instanceof SlackApiError && error.code === "channel_not_found") return null;
-      throw error;
-    });
-    if (!body) return { isMember: false, isGroupDm: false };
-    const info = body.channel as Record<string, unknown>;
-    return {
-      isMember: info.is_member === true || info.is_im === true || info.is_mpim === true,
-      isGroupDm: info.is_mpim === true,
-    };
-  },
+  (ctx: Context, input) => channelInfoHandler(ctx, input),
 );
 
 const dmChannel = query(
@@ -403,23 +308,7 @@ const dmChannel = query(
     input: object({ userId: string({ minLength: 1 }) }),
     output: object({ channel: json() }),
   },
-  async (ctx: Context, { userId }) => {
-    if (!slackUserIdFormat.test(userId))
-      throw new Error(`userId must be a Slack user ID such as U123, got "${userId}".`);
-    let cursor: string | undefined;
-    for (let page = 0; page < 20; page++) {
-      const body = await callSlack(ctx, "conversations.list", { types: "im", limit: 1000, cursor });
-      const found = ((body.channels ?? []) as Record<string, unknown>[]).find(
-        (im) => im.user === userId && im.is_user_deleted !== true,
-      );
-      if (found) return { channel: String(found.id) };
-      cursor =
-        ((body.response_metadata as Record<string, unknown> | undefined)?.next_cursor as string | undefined) ||
-        undefined;
-      if (!cursor) break;
-    }
-    return { channel: null };
-  },
+  (ctx: Context, input) => dmChannelHandler(ctx, input),
 );
 
 const whoAmI = query(
@@ -428,66 +317,53 @@ const whoAmI = query(
     input: object({}),
     output: object({ userId: string(), user: string(), team: string(), teamId: string(), url: string() }),
   },
-  async (ctx: Context) => {
-    const body = await callSlack(ctx, "auth.test", {}, "POST");
-    return {
-      userId: String(body.user_id),
-      user: String(body.user),
-      team: String(body.team),
-      teamId: String(body.team_id),
-      url: String(body.url),
-    };
-  },
+  (ctx: Context) => whoAmIHandler(ctx),
 );
 
-const signatureOwner = "AI agent";
-
-const canonicalAgentNames: Record<string, string> = {
-  claude: "Claude",
-  "claude code": "Claude",
-  codex: "Codex",
-  "codex cli": "Codex",
-  opencode: "OpenCode",
-  "open code": "OpenCode",
-  cursor: "Cursor",
-  gemini: "Gemini",
-  "gemini cli": "Gemini",
-  amp: "Amp",
+type OutboundOp = "post" | "update" | "addReaction" | "removeReaction" | "startUpload" | "finishUpload";
+type Plan<Params extends SlackParams, Preview = never> = {
+  method: string;
+  params: Params;
+  preview: Preview | null;
 };
-const modelNamePattern = /\b(?:opus|sonnet|haiku|fable|gpt|sol|astra|o\d)\b/i;
 
-function agentName(agent: string) {
-  const trimmed = agent.trim().replace(/\s+/g, " ");
-  if (!/^[A-Za-z][A-Za-z0-9 .-]{0,23}$/.test(trimmed)) {
-    throw new Error(
-      `agent must be the bare name of the coding tool you run in, such as "Claude", "Codex" or "OpenCode", got "${agent}".`,
-    );
-  }
-  if (/agent/i.test(trimmed)) {
-    throw new Error(
-      `Pass only the tool name, such as "Claude", "Codex" or "OpenCode"; the tool adds ", ${signatureOwner}".`,
-    );
-  }
-  if (modelNamePattern.test(trimmed)) {
-    throw new Error(
-      `"${trimmed}" is a model name. Pass the coding tool you run in instead, such as "Claude", "Codex" or "OpenCode".`,
-    );
-  }
-  return canonicalAgentNames[trimmed.toLowerCase()] ?? trimmed;
+function outbound<T>(op: OutboundOp, input: object, extra: Record<string, unknown> = {}) {
+  return core<T>(op, {
+    input,
+    now: Date.now(),
+    personal: profile !== null,
+    signatureOwner: profile?.signatureOwner,
+    issueBase: profile?.issueBase,
+    issuePrefixes: profile?.issuePrefixes,
+    ...extra,
+  });
 }
 
-function signedText(text: string, agent: string) {
-  const unsigned = text.trimEnd();
-  if (/(^|\n)— [A-Za-z][A-Za-z0-9 .-]{0,23}, AI agent$/i.test(unsigned))
-    throw new Error("Omit the signature. The app adds it.");
-  if (/<!(?:channel|here|everyone)(?:>|\|)/i.test(unsigned)) throw new Error("Broadcast mentions are disabled.");
-  if (!unsigned) throw new Error("Empty message.");
-  return `${unsigned}\n— ${agentName(agent)}, ${signatureOwner}`;
+function scheduleTime(sendAt: unknown): { postAt?: number; postAtIso?: string } {
+  if (sendAt == null) return {};
+  const epoch = typeof sendAt === "number" || (typeof sendAt === "string" && /^\d+$/.test(sendAt));
+  const seconds = epoch ? Number(sendAt) : typeof sendAt === "string" ? Date.parse(sendAt) / 1000 : NaN;
+  const postAt = Number.isFinite(seconds) ? Math.floor(seconds) : 0;
+  const postAtIso = Number.isFinite(seconds) ? new Date(postAt * 1000).toJSON() ?? undefined : undefined;
+  return { postAt, postAtIso };
 }
+
+type PostPreview = {
+  channel: string;
+  ts: null;
+  permalink: null;
+  text: string;
+  posted: false;
+  reaction: string | null;
+  scheduled?: false;
+  scheduledMessageId?: null;
+  postAt?: string;
+};
+type PostPlan = Plan<SlackParams & { text: string }, PostPreview> & { reaction?: string };
 
 const postMessage = mutation(
   {
-    approval: always(),
+    ...approval,
     description:
       "Post as the connected user. Use dryRun for a preview. Set threadTs to reply and eventRef only for an onReceipt reply. Supply agent for the signature. Set sendAt for scheduled messages. Never repeat an uncertain send.",
     input: object({
@@ -513,57 +389,32 @@ const postMessage = mutation(
       postAt: string().optional(),
     }),
   },
-  async (ctx: Context, { channel, text, agent, threadTs, eventRef, unfurlLinks, dryRun, sendAt }) => {
-    if (!/^[CDG][A-Z0-9]+$/.test(channel)) throw new Error("Use a Slack channel ID.");
-    if (threadTs !== undefined) requireSlackTs("threadTs", threadTs);
-    if (eventRef && (!threadTs || sendAt != null))
-      throw new Error("A watched reply needs threadTs and must be immediate.");
-    const finalText = signedText(text, agent);
-    if (sendAt !== undefined && sendAt !== null) {
-      const postAt = postAtOf(sendAt);
-      const scheduled = dryRun
-        ? null
-        : await callSlack(
-            ctx,
-            "chat.scheduleMessage",
-            {
-              channel,
-              text: finalText,
-              post_at: postAt,
-              thread_ts: threadTs,
-              unfurl_links: unfurlLinks,
-              unfurl_media: unfurlLinks,
-            },
-            "POST",
-          );
-      const deferredReaction = null;
-      const scheduledMessageId = scheduled ? String(scheduled.scheduled_message_id) : null;
-      const postAtIso = new Date(postAt * 1000).toISOString();
-      const scheduledChannel = scheduled ? String(scheduled.channel) : channel;
+  async (ctx: Context, input) => {
+    const { channel, threadTs, eventRef, sendAt } = input;
+    const time = scheduleTime(sendAt);
+    const plan = outbound<PostPlan>("post", input, time);
+    if (plan.preview) return plan.preview;
+    const finalText = plan.params.text;
+    if (plan.method === "chat.scheduleMessage") {
+      const scheduled = await callSlack(ctx, plan.method, plan.params, "POST");
       return {
-        channel: scheduledChannel,
+        channel: String(scheduled.channel),
         ts: null,
         permalink: null,
         text: finalText,
         posted: false,
-        reaction: deferredReaction,
-        scheduled: scheduled !== null,
-        scheduledMessageId,
-        postAt: postAtIso,
+        reaction: plan.reaction ?? null,
+        scheduled: true,
+        scheduledMessageId: String(scheduled.scheduled_message_id),
+        postAt: time.postAtIso,
       };
     }
-    if (dryRun) return { channel, ts: null, permalink: null, text: finalText, posted: false, reaction: null };
     const reservation = eventRef ? { eventRef, channel, threadTs, attempt: crypto.randomUUID() } : undefined;
     if (reservation) {
       const held = await callIntake(ctx, "POST", "/reply", reservation);
       if (held.reserved !== true) throw new Error("Reply reservation failed. Inspect watches.pending before retrying.");
     }
-    const body = await callSlack(
-      ctx,
-      "chat.postMessage",
-      { channel, text: finalText, thread_ts: threadTs, unfurl_links: unfurlLinks, unfurl_media: unfurlLinks },
-      "POST",
-    ).catch((error) => {
+    const body = await callSlack(ctx, plan.method, plan.params, "POST").catch((error) => {
       if (reservation)
         throw new Error("Reply held for reconciliation. Check Slack and watches.pending before retrying.");
       throw error;
@@ -580,7 +431,15 @@ const postMessage = mutation(
       receiptRecorded = Array.isArray(result?.acked) && result.acked.length === 1;
     }
     const permalink = await permalinkOf(ctx, postedChannel, postedTs);
-    const reacted = null;
+    let reaction: string | JsonObject | null = null;
+    if (profile && plan.reaction) {
+      try {
+        await addReactionHandler(ctx, { channel: postedChannel, ts: postedTs, name: plan.reaction });
+        reaction = plan.reaction;
+      } catch (error) {
+        reaction = { name: plan.reaction, error: error instanceof SlackApiError ? error.message : "Reaction failed." };
+      }
+    }
     return {
       channel: postedChannel,
       ts: postedTs,
@@ -588,7 +447,7 @@ const postMessage = mutation(
       text: finalText,
       posted: true,
       ...(reservation ? { receiptRecorded } : {}),
-      reaction: reacted,
+      reaction,
     };
   },
 );
@@ -611,14 +470,17 @@ async function findMessage(ctx: SlackContext, channel: string, ts: string) {
     inclusive: true,
     limit: 1,
   });
-  return ((body.messages ?? []) as SlackMessage[]).find((message) => message.ts === ts) ?? null;
+  return ((body.messages ?? []) as { ts?: string; user?: string }[]).find((message) => message.ts === ts) ?? null;
 }
+
+type UpdateParams = { channel: string; ts: string; text: string };
+type UpdatePreview = UpdateParams & { permalink: null; updated: false };
 
 const updateMessage = mutation(
   {
-    approval: always(),
+    ...approval,
     description:
-      'Required before editing: read the Slack tools skill with skills({app:\'slack\',name:\'tools\'}). Replace the text of a message the signed-in user posted (for example one from messages.post or the comment of files.finishUpload); messages by anyone else are refused. Only use when the user asked for it or a standing instruction requires it. text is the whole new text, signed "— <agent>, AI agent" exactly like messages.post; never write a signature yourself. agent is the coding tool you run in ("Claude", "Codex"...), never a model name. Set dryRun to get the final text without editing. Slack cannot add a file to an existing message: to attach one, post it with files.startUpload and files.finishUpload, which create a new message.',
+      'Required before editing: read the Slack tools skill with skills({app:\'slack\',name:\'tools\'}). Replace the text of a message the signed-in user posted (for example one from messages.post or the comment of files.finishUpload); messages by anyone else are refused. Only use when the user asked for it or a standing instruction requires it. text is the whole new text, signed automatically exactly like messages.post; never write a signature yourself. agent is the coding tool you run in ("Claude", "Codex"...), never a model name. Set dryRun to get the final text without editing. Slack cannot add a file to an existing message: to attach one, post it with files.startUpload and files.finishUpload, which create a new message.',
     input: object({
       channel: string({ minLength: 1 }),
       ts: string({ minLength: 1 }),
@@ -628,17 +490,13 @@ const updateMessage = mutation(
     }),
     output: object({ channel: string(), ts: string(), permalink: json(), text: string(), updated: boolean() }),
   },
-  async (ctx: Context, { channel, ts, text, agent, dryRun }) => {
-    requireSlackTs("ts", ts);
-    const finalText = signedText(text, agent);
-    const [message, userId] = await Promise.all([findMessage(ctx, channel, ts), signedInUserId(ctx)]);
-    if (!message) throw new Error(`No message with ts ${ts} in ${channel} that the signed-in user can see.`);
-    if (message.user !== userId)
-      throw new Error(
-        `Message ${ts} in ${channel} was posted by ${message.user ?? message.bot_id ?? "someone else"}, not the signed-in user ${userId}; only your own messages can be edited.`,
-      );
-    if (dryRun) return { channel, ts, permalink: null, text: finalText, updated: false };
-    const body = await callSlack(ctx, "chat.update", { channel, ts, text: finalText }, "POST");
+  async (ctx: Context, input) => {
+    const { channel, ts } = input;
+    const [message, owner] = await Promise.all([findMessage(ctx, channel, ts), signedInUserId(ctx)]);
+    const plan = outbound<Plan<UpdateParams, UpdatePreview>>("update", input, { owner, author: message?.user });
+    if (plan.preview) return plan.preview;
+    const body = await callSlack(ctx, plan.method, plan.params, "POST");
+    const finalText = plan.params.text;
     const updatedChannel = String(body.channel ?? channel);
     return {
       channel: updatedChannel,
@@ -649,27 +507,6 @@ const updateMessage = mutation(
     };
   },
 );
-
-const maxScheduleDays = 120;
-
-// An ISO time must carry its offset, so a bare local time never lands at the wrong hour.
-function postAtOf(sendAt: unknown) {
-  const isEpoch = typeof sendAt === "number" || (typeof sendAt === "string" && /^\d+$/.test(sendAt));
-  const isZonedIso = typeof sendAt === "string" && /T.*(?:Z|[+-]\d{2}:?\d{2})$/i.test(sendAt);
-  if (!isEpoch && !isZonedIso)
-    throw new Error(
-      `sendAt must be epoch seconds or an ISO 8601 time with a timezone offset, such as 2026-11-23T09:00:00-06:00, got ${JSON.stringify(sendAt)}.`,
-    );
-  const seconds = Math.floor(isEpoch ? Number(sendAt) : Date.parse(String(sendAt)) / 1000);
-  if (!Number.isFinite(seconds)) throw new Error(`sendAt ${JSON.stringify(sendAt)} is not a valid time.`);
-  const nowSeconds = Date.now() / 1000;
-  if (seconds <= nowSeconds) throw new Error(`sendAt ${JSON.stringify(sendAt)} is in the past; pass a future time.`);
-  if (seconds > nowSeconds + maxScheduleDays * 86_400)
-    throw new Error(
-      `sendAt ${JSON.stringify(sendAt)} is more than ${maxScheduleDays} days out; Slack schedules at most ${maxScheduleDays} days ahead.`,
-    );
-  return seconds;
-}
 
 const ScheduledMessage = object({
   scheduledMessageId: string(),
@@ -685,32 +522,12 @@ const listScheduledMessages = query(
     input: object({ channel: string().optional() }),
     output: array(ScheduledMessage),
   },
-  async (ctx: Context, { channel }) => {
-    const pending: { scheduledMessageId: string; channel: string; postAt: string; textPreview: string }[] = [];
-    let cursor: string | undefined;
-    for (let page = 0; page < 10; page++) {
-      const body = await callSlack(ctx, "chat.scheduledMessages.list", { channel, limit: 100, cursor });
-      for (const message of (body.scheduled_messages ?? []) as Record<string, unknown>[]) {
-        const postAt = new Date(Number(message.post_at) * 1000).toISOString();
-        pending.push({
-          scheduledMessageId: String(message.id),
-          channel: String(message.channel_id),
-          postAt,
-          textPreview: String(message.text ?? "").slice(0, 200),
-        });
-      }
-      cursor =
-        ((body.response_metadata as Record<string, unknown> | undefined)?.next_cursor as string | undefined) ||
-        undefined;
-      if (!cursor) break;
-    }
-    return pending.sort((a, b) => a.postAt.localeCompare(b.postAt));
-  },
+  (ctx: Context, input) => listScheduledMessagesHandler(ctx, input),
 );
 
 const cancelScheduledMessage = mutation(
   {
-    approval: always(),
+    ...approval,
     description:
       "Cancel a pending scheduled Slack message by its channel and scheduledMessageId, from messages.post with sendAt or messages.scheduled.list.",
     input: object({ channel: string({ minLength: 1 }), scheduledMessageId: string({ minLength: 1 }) }),
@@ -724,23 +541,6 @@ const cancelScheduledMessage = mutation(
 
 const mediaScopes = ["reactions:write", "files:write"];
 
-export async function grantedScopes(ctx: SlackContext, { required }: { required: readonly string[] }) {
-  const response = await ctx.fetch("https://slack.com/api/auth.test", {
-    method: "POST",
-    redirect: "error",
-    signal: boundedSignal(ctx.signal),
-    headers: ctx.user.accounts.slack.headers(),
-  });
-  const body = (await response.json()) as Record<string, unknown>;
-  if (body.ok !== true) throw new SlackApiError(`Slack auth.test failed: ${String(body.error)}.`, String(body.error));
-  const scopes = (response.headers.get("x-oauth-scopes") ?? "")
-    .split(",")
-    .map((scope) => scope.trim())
-    .filter(Boolean)
-    .sort();
-  return { scopes, missing: required.filter((scope) => !scopes.includes(scope)) };
-}
-
 const checkScopes = query(
   {
     description:
@@ -750,16 +550,6 @@ const checkScopes = query(
   },
   (ctx: Context, input) => grantedScopes(ctx, input),
 );
-
-// Slack emoji names are lowercase letters, digits and _ - + ', optionally with a ::skin-tone-2..6 suffix.
-const reactionNameFormat = /^[a-z0-9_+'-]+(?:::skin-tone-[2-6])?$/;
-
-function reactionName(name: string) {
-  const bare = name.trim().toLowerCase().replace(/^:/, "").replace(/:$/, "");
-  if (!reactionNameFormat.test(bare))
-    throw new Error(`name must be a Slack emoji name such as "eyes" or "white_check_mark", got "${name}".`);
-  return bare;
-}
 
 const ReactionInput = object({
   channel: string({ minLength: 1 }),
@@ -771,30 +561,29 @@ type ReactionArgs = { channel: string; ts: string; name: string };
 
 async function setReaction(
   ctx: SlackContext,
-  { channel, ts, name }: ReactionArgs,
-  method: "reactions.add" | "reactions.remove",
+  input: ReactionArgs,
+  op: "addReaction" | "removeReaction",
   unchangedCode: string,
 ) {
-  const emoji = reactionName(name);
-  requireSlackTs("ts", ts);
+  const { method, params } = outbound<Plan<{ name: string; timestamp: string; channel: string }>>(op, input);
   try {
-    await callSlack(ctx, method, { channel, timestamp: ts, name: emoji }, "POST");
-    return { channel, ts, name: emoji, changed: true };
+    await callSlack(ctx, method, params, "POST");
+    return { ...input, name: params.name, changed: true };
   } catch (error) {
     if (error instanceof SlackApiError && error.code === unchangedCode)
-      return { channel, ts, name: emoji, changed: false };
+      return { ...input, name: params.name, changed: false };
     throw error;
   }
 }
 
 export const addReactionHandler = (ctx: SlackContext, input: ReactionArgs) =>
-  setReaction(ctx, input, "reactions.add", "already_reacted");
+  setReaction(ctx, input, "addReaction", "already_reacted");
 export const removeReactionHandler = (ctx: SlackContext, input: ReactionArgs) =>
-  setReaction(ctx, input, "reactions.remove", "no_reaction");
+  setReaction(ctx, input, "removeReaction", "no_reaction");
 
 const addReaction = mutation(
   {
-    approval: always(),
+    ...approval,
     description:
       'React to a Slack message as the signed-in user, e.g. name "eyes" when starting on a request or "white_check_mark" when done. name is the emoji name with or without colons. Only react when the user asked for it or a standing instruction requires it. changed is false when the reaction was already there.',
     input: ReactionInput,
@@ -805,7 +594,7 @@ const addReaction = mutation(
 
 const removeReaction = mutation(
   {
-    approval: always(),
+    ...approval,
     description:
       "Remove a reaction the signed-in user added to a Slack message. changed is false when that reaction was not there.",
     input: ReactionInput,
@@ -814,49 +603,18 @@ const removeReaction = mutation(
   (ctx: Context, input) => removeReactionHandler(ctx, input),
 );
 
-// Slack's help center caps a single upload at 1 GB; the API reference gives no number.
-const maxUploadBytes = 1024 ** 3;
-const slackFileIdFormat = /^F[A-Z0-9]{2,}$/;
-// Our cap, matching what the Slack client lets one message carry; the API reference names none.
-const maxFilesPerShare = 10;
-const maxAltTextLength = 1000;
-
-// Slack accepts alt_txt on a video upload and completes the share, then never posts the message. Only images take it.
-const altTextImageExtensions: ReadonlySet<string> = new Set([
-  "png",
-  "jpg",
-  "jpeg",
-  "gif",
-  "webp",
-  "heic",
-  "heif",
-  "bmp",
-  "tif",
-  "tiff",
-]);
-const takesAltText = (filename: string) => altTextImageExtensions.has(filename.split(".").pop()?.toLowerCase() ?? "");
-
 export async function startUploadHandler(
   ctx: SlackContext,
-  { filename, length, altText }: { filename: string; length: number; altText?: string },
+  input: { filename: string; length: number; altText?: string },
 ) {
-  if (!Number.isInteger(length) || length < 1 || length > maxUploadBytes)
-    throw new Error(`length must be the file size in bytes, from 1 to ${maxUploadBytes}, got ${length}.`);
-  if (altText !== undefined && altText.length > maxAltTextLength)
-    throw new Error(`altText must be at most ${maxAltTextLength} characters.`);
-  const altTextSent = Boolean(altText?.trim()) && takesAltText(filename);
-  const body = await callSlack(
-    ctx,
-    "files.getUploadURLExternal",
-    { filename, length, alt_txt: altTextSent ? altText : undefined },
-    "FORM",
-  );
+  const { method, params, altTextSent } = outbound<Plan<SlackParams> & { altTextSent: boolean }>("startUpload", input);
+  const body = await callSlack(ctx, method, params, "FORM");
   return { fileId: String(body.file_id), uploadUrl: String(body.upload_url), altTextSent };
 }
 
 const startUpload = mutation(
   {
-    approval: always(),
+    ...approval,
     description:
       "Request an upload URL for a file name and byte length. Treat the URL as a secret. Upload the bytes to Slack directly, then call files.finishUpload. Only images support alt text.",
     input: object({ filename: string({ minLength: 1 }), length: number(), altText: string().optional() }),
@@ -864,10 +622,6 @@ const startUpload = mutation(
   },
   (ctx: Context, input) => startUploadHandler(ctx, input),
 );
-
-function signedComment(comment: string | undefined, agent: string) {
-  return comment?.trim() ? signedText(comment, agent) : `— ${agentName(agent)}, ${signatureOwner}`;
-}
 
 type FinishUploadArgs = {
   channel: string;
@@ -878,84 +632,22 @@ type FinishUploadArgs = {
   dryRun: boolean;
 };
 
-// Slack shares an upload asynchronously after files.completeUploadExternal answers ok, and a share that fails is never reported.
-const shareConfirmTimeoutMs = 15_000;
-const shareConfirmIntervalMs = 1_500;
-// Allows for clock skew between this worker and Slack when bounding the history read.
-const shareLookbackSeconds = 120;
+type UploadPreview = {
+  channel: string;
+  files: { id: string; title: string | null; permalink: null }[];
+  comment: string;
+  shared: false;
+  ts: null;
+  permalink: null;
+};
 
-const delay = (ms: number, signal: AbortSignal | undefined) =>
-  new Promise<void>((resolve, reject) => {
-    if (signal?.aborted) return reject(signal.reason);
-    const timer = setTimeout(resolve, ms);
-    signal?.addEventListener("abort", () => (clearTimeout(timer), reject(signal.reason)), { once: true });
-  });
-
-async function recentMessages(ctx: SlackContext, channel: string, threadTs: string | undefined, oldest: string) {
-  const body = threadTs
-    ? await callSlack(ctx, "conversations.replies", { channel, ts: threadTs, oldest, limit: 200 })
-    : await callSlack(ctx, "conversations.history", { channel, oldest, limit: 100 });
-  return (body.messages ?? []) as SlackMessage[];
-}
-
-async function confirmShare(
-  ctx: SlackContext,
-  channel: string,
-  threadTs: string | undefined,
-  fileIds: readonly string[],
-  startedAtSeconds: number,
-) {
-  const oldest = (startedAtSeconds - shareLookbackSeconds).toFixed(6);
-  const deadline = Date.now() + shareConfirmTimeoutMs;
-  for (;;) {
-    let messages: SlackMessage[];
-    try {
-      messages = await recentMessages(ctx, channel, threadTs, oldest);
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error);
-      throw new Error(
-        `Slack accepted ${fileIds.join(", ")} for ${channel}, but reading the conversation back to confirm the share failed: ${reason} Read channels.history${threadTs ? " or channels.thread" : ""} before retrying, so the file is not posted twice.`,
-      );
-    }
-    const carrier = messages.find((message) =>
-      (message.files ?? []).some((file) => file.id !== undefined && fileIds.includes(file.id)),
-    );
-    if (carrier?.ts) return { message: carrier, ts: carrier.ts };
-    if (Date.now() + shareConfirmIntervalMs > deadline) break;
-    await delay(shareConfirmIntervalMs, ctx.signal);
-  }
-  throw new Error(
-    `Slack accepted ${fileIds.join(", ")} and answered ok, but no message carrying ${fileIds.length > 1 ? "them" : "it"} appeared in ${channel}${threadTs ? ` thread ${threadTs}` : ""} within ${shareConfirmTimeoutMs / 1000} seconds, so the file was uploaded but not shared. Slack shares asynchronously and reports no error when the share fails. Known cause: alt text on a non-image file, which files.startUpload no longer sends. Other causes: the file failed processing (for example bytes that do not match the file name's type) or the conversation does not accept files. Check channels.history${threadTs ? " or channels.thread" : ""} before retrying, in case Slack posts it late, then start a new upload.`,
-  );
-}
-
-export async function finishUploadHandler(
-  ctx: SlackContext,
-  { channel, files, agent, comment, threadTs, dryRun }: FinishUploadArgs,
-) {
-  if (files.length === 0 || files.length > maxFilesPerShare)
-    throw new Error(`files must list 1 to ${maxFilesPerShare} fileIds from files.startUpload.`);
-  for (const file of files)
-    if (!slackFileIdFormat.test(file.id))
-      throw new Error(`files[].id must be a Slack file id such as F0123ABCD from files.startUpload, got "${file.id}".`);
-  if (threadTs !== undefined) requireSlackTs("threadTs", threadTs);
-  const finalComment = signedComment(comment, agent);
-  const requested = files.map((file) => ({ id: file.id, title: file.title ?? null, permalink: null }));
-  if (dryRun) return { channel, files: requested, comment: finalComment, shared: false, ts: null, permalink: null };
+export async function finishUploadHandler(ctx: SlackContext, input: FinishUploadArgs) {
+  const { channel, files, threadTs } = input;
+  const plan = outbound<Plan<SlackParams & { initial_comment: string }, UploadPreview>>("finishUpload", input);
+  if (plan.preview) return plan.preview;
+  const finalComment = plan.params.initial_comment;
   const startedAtSeconds = Date.now() / 1000;
-  const body = await callSlack(
-    ctx,
-    "files.completeUploadExternal",
-    {
-      files: JSON.stringify(
-        files.map((file) => (file.title === undefined ? { id: file.id } : { id: file.id, title: file.title })),
-      ),
-      channel_id: channel,
-      thread_ts: threadTs,
-      initial_comment: finalComment,
-    },
-    "FORM",
-  );
+  const body = await callSlack(ctx, plan.method, plan.params, "FORM");
   const uploaded = ((body.files ?? []) as Record<string, unknown>[]).map((file) => ({
     id: String(file.id),
     title: (file.title as string | undefined) ?? null,
@@ -986,9 +678,9 @@ export async function finishUploadHandler(
 
 const finishUpload = mutation(
   {
-    approval: always(),
+    ...approval,
     description:
-      'Required before posting: read the Slack tools skill with skills({app:\'slack\',name:\'tools\'}). Step 2 of posting files: share files uploaded with files.startUpload in a channel or, with threadTs, a thread, as the signed-in Slack user. Only use when the user asked for it or a standing instruction requires it. The comment is signed "— <agent>, AI agent" like messages.post, and a file with no comment still gets the signature line; never write one yourself. agent is the coding tool you run in ("Claude", "Codex"...), never a model name. Up to 10 files share one comment. channel must be a conversation id (C…, G… or D…). Slack shares asynchronously, so after completing the upload this tool reads the conversation back for up to 15 seconds and returns shared: true only with the ts and permalink of the message carrying the files. If no such message appears, it throws: the file was uploaded but not shared, and the error says why that can happen. Check channels.history before retrying so nothing posts twice. Set dryRun to get the final comment without sharing; a dry run does not keep the upload.',
+      'Required before posting: read the Slack tools skill with skills({app:\'slack\',name:\'tools\'}). Step 2 of posting files: share files uploaded with files.startUpload in a channel or, with threadTs, a thread, as the signed-in Slack user. Only use when the user asked for it or a standing instruction requires it. The comment is signed automatically like messages.post, and a file with no comment still gets the signature line; never write one yourself. agent is the coding tool you run in ("Claude", "Codex"...), never a model name. Up to 10 files share one comment. channel must be a conversation id (C…, G… or D…). Slack shares asynchronously, so after completing the upload this tool reads the conversation back for up to 15 seconds and returns shared: true only with the ts and permalink of the message carrying the files. If no such message appears, it throws: the file was uploaded but not shared, and the error says why that can happen. Check channels.history before retrying so nothing posts twice. Set dryRun to get the final comment without sharing; a dry run does not keep the upload.',
     input: object({
       channel: string({ minLength: 1 }),
       files: array(object({ id: string({ minLength: 1 }), title: string().optional() })),
@@ -1009,80 +701,6 @@ const finishUpload = mutation(
   (ctx: Context, input) => finishUploadHandler(ctx, input),
 );
 
-const thumbnailSizes: readonly number[] = [64, 80, 160, 360, 480, 720, 800, 960, 1024];
-const maxDownloadBytes = 20 * 1024 ** 2;
-const slackFilesHost = "files.slack.com";
-const viewableImageTypes: ReadonlySet<string> = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
-
-function base64Of(bytes: Uint8Array) {
-  let binary = "";
-  for (let offset = 0; offset < bytes.length; offset += 0x8000)
-    binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
-  return btoa(binary);
-}
-
-export async function downloadHandler(ctx: SlackContext, { file, thumbnail }: { file: string; thumbnail?: number }) {
-  if (!slackFileIdFormat.test(file)) throw new Error(`file must be a Slack file id such as F0123ABCD, got "${file}".`);
-  if (thumbnail !== undefined && !thumbnailSizes.includes(thumbnail))
-    throw new Error(`thumbnail must be one of ${thumbnailSizes.join(", ")}, got ${thumbnail}.`);
-  const info = (await callSlack(ctx, "files.info", { file })).file as Record<string, unknown>;
-  const name = typeof info.name === "string" ? info.name : file;
-  const fileType = typeof info.mimetype === "string" ? info.mimetype : "application/octet-stream";
-  const source = thumbnail === undefined ? (info.url_private_download ?? info.url_private) : info[`thumb_${thumbnail}`];
-  if (typeof source !== "string") {
-    throw new Error(
-      thumbnail === undefined
-        ? `Slack gives no download URL for ${file} (${fileType}); it may be an external file such as a Google Drive link.`
-        : `Slack has no ${thumbnail}px thumbnail for ${file} (${fileType}). Thumbnails exist only for images, at sizes up to the original's.`,
-    );
-  }
-  const url = new URL(source);
-  if (url.protocol !== "https:" || url.host !== slackFilesHost || url.username || url.password)
-    throw new Error(`Slack points ${file} at ${url.host}, not ${slackFilesHost}, so the token is not sent there.`);
-  if (thumbnail === undefined && typeof info.size === "number" && info.size > maxDownloadBytes) {
-    throw new Error(
-      `${file} is ${info.size} bytes, over the ${maxDownloadBytes}-byte download limit.${fileType.startsWith("image/") ? " Pass thumbnail for a smaller copy." : ""}`,
-    );
-  }
-  const response = await ctx.fetch(url.toString(), {
-    signal: boundedSignal(ctx.signal),
-    redirect: "manual",
-    headers: ctx.user.accounts.slack.headers(),
-  });
-  if (response.status !== 200) throw new Error(`Slack answered HTTP ${response.status} for the bytes of ${file}.`);
-  const contentType = response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
-  if (contentType === "text/html" && fileType !== "text/html")
-    throw new Error(
-      `Slack answered with a web page instead of ${file}: the token lacks files:read or cannot see this file.`,
-    );
-  const reader = response.body?.getReader();
-  if (!reader) throw new Error("Missing file body");
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    size += value.length;
-    if (size > maxDownloadBytes) {
-      await reader.cancel();
-      throw new Error("File exceeds 20 MiB");
-    }
-    chunks.push(value);
-  }
-  const bytes = new Uint8Array(size);
-  let offset = 0;
-  for (const chunk of chunks) {
-    bytes.set(chunk, offset);
-    offset += chunk.length;
-  }
-  const mimeType = (thumbnail === undefined ? fileType : contentType) ?? fileType;
-  const data = base64Of(bytes);
-  const content: JsonObject = viewableImageTypes.has(mimeType)
-    ? { type: "image", mimeType, data }
-    : { type: "resource", resource: { uri: `file:///${encodeURIComponent(name)}`, mimeType, blob: data } };
-  return { id: file, name, mimetype: mimeType, bytes: bytes.length, thumbnail: thumbnail ?? null, content };
-}
-
 const download = query(
   {
     description:
@@ -1102,64 +720,75 @@ const download = query(
 
 type WriteContext = MutationContext<typeof requirements>;
 
-const slackTsFormat = /^\d{10}\.\d{6}$/;
-const slackUserIdFormat = /^[UW][A-Z0-9]{2,}$/;
-
-function requireSlackTs(name: string, value: string) {
-  if (!slackTsFormat.test(value))
-    throw new Error(`${name} must be a Slack message ts such as 1730000000.123456, got "${value}".`);
-  return value;
+function watchesEndpoint(path: string) {
+  if (profile === null) return "http://127.0.0.1:4799/watches" + path;
+  const url = new URL(profile.watchesUrl);
+  if (url.protocol !== "https:" || url.username || url.password)
+    throw new Error("The personal watch service requires an absolute HTTPS base URL.");
+  url.pathname = url.pathname.replace(/\/$/, "");
+  if (path.startsWith("?")) {
+    new URLSearchParams(path).forEach((value, key) => url.searchParams.set(key, value));
+  } else {
+    url.pathname += path;
+  }
+  return url.href;
 }
 
-const intakeWatchesUrl = "http://127.0.0.1:4799/watches";
 async function callIntake(
   ctx: SlackContext,
   method: "GET" | "POST" | "DELETE",
   path: string,
   body?: Record<string, unknown>,
 ) {
-  const accounts = ctx.user.accounts.intake;
-  if (accounts.length !== 1) throw new Error("Connect one local watch service account to use watches.");
-  const identity = await callSlack(ctx, "auth.test", {}, "POST");
+  const endpoint = watchesEndpoint(path);
+  const headers: Record<string, string> = { "content-type": "application/json" };
+  if (profile === null) {
+    const accounts = "intake" in ctx.user.accounts ? ctx.user.accounts.intake : [];
+    if (accounts.length !== 1) throw new Error("Connect one local watch service account to use watches.");
+    Object.assign(headers, accounts[0].headers());
+    const identity = await callSlack(ctx, "auth.test", {}, "POST");
+    checkIdentity(identity);
+    headers["x-slack-team"] = String(identity.team_id);
+    headers["x-slack-user"] = String(identity.user_id);
+  }
   const response = await ctx
-    .fetch(intakeWatchesUrl + path, {
+    .fetch(endpoint, {
       method,
-      redirect: "error",
+      redirect: "manual",
       signal: boundedSignal(ctx.signal),
-      headers: {
-        ...accounts[0].headers(),
-        "content-type": "application/json",
-        "x-slack-team": String(identity.team_id),
-        "x-slack-user": String(identity.user_id),
-      },
+      headers,
       body: body === undefined ? undefined : JSON.stringify(body),
     })
     .catch(() => {
       throw new Error("Watch service unavailable. Check watches.list or watches.pending before retrying.");
     });
+  rejectRedirect(response);
   const payload = (await response.json()) as JsonObject;
   if (!response.ok) throw new Error("Watch service: " + (payload.error ?? response.status));
   return payload;
 }
+
 const T3Thread = object({ environmentId: string({ minLength: 1 }), threadId: string({ minLength: 1 }) });
+
+const watchFields = {
+  t3Thread: T3Thread,
+  kind: string({ minLength: 1 }),
+  target: json(),
+  sinceTs: string().optional(),
+  requireAck: boolean().optional(),
+  ackPolicy: string().optional(),
+  expiresAt: string().optional(),
+  label: string().optional(),
+  idempotencyKey: string({ minLength: 1 }).optional(),
+};
 
 const createWatch = mutation(
   {
-    approval: always(),
-    description:
-      "Watch Slack via a preconfigured T3 route. Use thread {channel, threadTs}, conversation {channel}, dm {channel} using the D ID from users.dmChannel, or mentions {userId, channels}. Default 72 hours, manual ack, metadata only. Include message text only with permission. See the tools skill for policies and retries.",
-    input: object({
-      t3Thread: T3Thread,
-      kind: string({ minLength: 1 }),
-      target: json(),
-      sinceTs: string().optional(),
-      requireAck: boolean().optional(),
-      ackPolicy: string().optional(),
-      expiresAt: string().optional(),
-      label: string().optional(),
-      includeMessageText: boolean().optional(),
-      idempotencyKey: string({ minLength: 1 }).optional(),
-    }),
+    ...approval,
+    description: profile
+      ? "Wake the destination T3 thread on new Slack messages. Use thread {channel, threadTs}, conversation {channel}, dm {userId} or mentions {userId, channels}. Defaults to onCompletion. Use webhookUrl only for a designated service."
+      : "Watch Slack via a preconfigured T3 route. Use thread {channel, threadTs}, conversation {channel}, dm {channel} using the D ID from users.dmChannel, or mentions {userId, channels}. Default 72 hours, manual ack, metadata only. Include message text only with permission. See the tools skill for policies and retries.",
+    input: object(profile === null ? { ...watchFields, includeMessageText: boolean().optional() } : { ...watchFields, webhookUrl: json().optional() }),
     output: json(),
   },
   async (ctx: WriteContext, input) =>
@@ -1179,7 +808,7 @@ const listIntakeWatches = query(
 
 const subscribeIntakeWatch = mutation(
   {
-    approval: always(),
+    ...approval,
     description:
       "Add targets to an existing watch by id within the configured route. Each channel wakes on its top-level messages, or on mentions of the watched user for a mentions watch; each {channel, threadTs} wakes on replies under that message, mentioning the watched user for a mentions watch. sinceTs (default now) is where the new targets start.  Returns the watch row with its subscriptions.",
     input: object({
@@ -1211,7 +840,7 @@ const pendingIntakeWatch = query(
 
 const ackIntakeWatch = mutation(
   {
-    approval: always(),
+    ...approval,
     description:
       "For manual events only, acknowledge handled events so intake stops re-sending them. keys are the `<channel>:<ts>` keys from the wakes; a key never sent comes back in unknown.",
     input: object({ id: string({ minLength: 1 }), keys: array(string({ minLength: 1 })) }),
@@ -1225,7 +854,7 @@ const ackIntakeWatch = mutation(
 
 const deleteIntakeWatch = mutation(
   {
-    approval: always(),
+    ...approval,
     description: "Remove a watch created with watches.create, by its id.",
     input: object({ id: string({ minLength: 1 }) }),
     output: object({ deleted: boolean() }),

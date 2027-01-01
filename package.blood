@@ -1,0 +1,7 @@
+Package {
+    name: "slack"
+    version: "0.1.0"
+    toolchain: "0.0.30"
+    ffi: Ffi { symbols: ["slack_call"] }
+    deps: [Dep { name: "schedule", source: .Blood, caps: [.Clock] }]
+}

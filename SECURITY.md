@@ -40,6 +40,23 @@ erase those copies. When enabled, `onCompletion` reads the destination
 task's deliveries and matching runs in T3's local SQLite database. It proves
 run completion only. Use manual acknowledgment for external side effects.
 
+## Optional recovery
+
+The public listener reads no history by default. Setting `recoveryToken` in
+the same protected config enables history reads on connection and once per
+minute. Use a dedicated user token for the configured workspace and user,
+with only the history scopes needed for the chosen conversations. This
+adds a user credential outside Executor. Keep it out of logs and backups,
+and revoke it separately on removal. Recovery verifies the user and team
+before reading and refuses redirects.
+
+Recovery reads at most four pages per target per pass and rotates through
+up to ten threads alongside subscribed channels. It can see nonmatching
+messages in those conversations. Only matches are queued, subject to the
+same sender and text controls as live events. Slack rate limits, missing
+history access and unavailable older pages can leave gaps. Check history
+manually before assuming a conversation was quiet.
+
 ## Rotation and removal
 
 1. Delete watches and disable their T3 webhook tasks. Remove the local

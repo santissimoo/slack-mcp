@@ -1,0 +1,65 @@
+namespace slack
+
+priv fn backoff(failures: u64, base_ms: u64, cap_ms: u64) -> u64 {
+    let driver = schedule.exponential(base_ms * 1000000).start()
+    for _ in 0..std.num.min(failures, 12) { let _ = driver.step(0, 0, .None) }
+    if driver.step(0, 0, .None) is .Continue { delay_ns, .. } {
+        return std.num.min(delay_ns / 1000000, cap_ms)
+    }
+    cap_ms
+}
+
+priv fn reply(data: std.json.Value) -> std.json.Value fails { Refusal } {
+    let input = field(data, "input")
+    let attempt = string(input, "attempt")
+    require(field(input, "eventRef").is_str() && attempt.len() == 36, "Invalid reservation")?
+    for i in 0..attempt.len() {
+        let b = attempt.byte(i)
+        require(b == 45 || std.text.is_ascii_digit(b) || (b >= 97 && b <= 102), "Invalid reservation")?
+    }
+    let event = field(data, "event")
+    let watch = field(data, "watch")
+    require(event.is_object() && field(watch, "id") == field(event, "watch") &&
+        string(watch, "ackPolicy") == "onReceipt" && field(event, "channel") == field(input, "channel") &&
+        field(event, "parent") == field(input, "threadTs") && field(event, "ref") == field(input, "eventRef"),
+        "Reply does not match event")?
+    if !has(input, "postedTs") {
+        require(string(event, "state") == "awaiting_ack" && field(event, "reservation").is_null(), "Reply held or already handled")?
+        return .Str("hold")
+    }
+    let posted = string(input, "postedTs")
+    require(timestamp(posted) && std.text.cmp(posted, string(event, "parent")) == .Greater &&
+        string(event, "reservation") == attempt &&
+        (field(event, "posted").is_null() || string(event, "posted") == posted), "Mismatched confirmation")?
+    .Str("confirm")
+}
+
+priv fn delivery(data: std.json.Value) -> std.json.Value fails { Refusal } {
+    let event = field(data, "event")
+    let attempt = number(event, "attempts") + 1
+    let watch = string(event, "watch")
+    let key = string(event, "key")
+    let failures = number(event, "failures")
+    let now = number(data, "now")
+    let result = std.json.object()
+    if !has(data, "status") {
+        let .Object { keys, values } = field(data, "body") else { fail Refusal { message: "Missing event body" } }
+        for i in 0..keys.len() { result.push(keys.get(i), values.get(i)) }
+        result.push("attempt", std.json.Value.from_u64(attempt))
+        result.push("deliveryKey", .Str("$watch:$key:$attempt"))
+        return result.finish()
+    }
+    let status = number(data, "status")
+    let accepted = status >= 200 && status < 300
+    let state = if status == 404 || status == 410 { "retired" }
+        else if accepted { if string(data, "policy") == "none" { "acked" } else { "awaiting_ack" } }
+        else if failures >= 11 { "exhausted" }
+        else { string(event, "state") }
+    let delay = if accepted { 1800000 } else { backoff(failures, 10000, 1800000) }
+    result.push("state", .Str(state.clone()))
+    result.push("scrub", .Bool(state == "acked" || state == "exhausted"))
+    result.push("due", std.json.Value.from_u64(now + delay))
+    result.push("attempts", std.json.Value.from_u64(if accepted { attempt } else { attempt - 1 }))
+    result.push("failures", std.json.Value.from_u64(if accepted { 0 } else { failures + 1 }))
+    result.finish()
+}

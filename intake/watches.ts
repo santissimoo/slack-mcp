@@ -1,13 +1,15 @@
+import { core, Refusal } from "../executor-app/core";
+import { recover } from "./recovery";
 import { closeSync, constants, fstatSync, openSync } from "node:fs";
 import { Database } from "bun:sqlite";
 import { join } from "node:path";
-import { directory, sameThread, type Settings, type Destination, type Route } from "./config";
+import { directory, sameThread, type Settings, type Destination } from "./config";
 import { completed } from "./completion";
 import { currentSocketHealth, type SocketMessage } from "./socket";
 
 type Filter = { channel: string; threadTs?: string; since: string };
 type Policy = "manual" | "onReceipt" | "onCompletion" | "none";
-type Watch = {
+export type Watch = {
   id: string;
   t3Thread: Destination;
   kind: "conversation" | "thread" | "dm" | "mentions";
@@ -36,16 +38,10 @@ type Event = {
   posted: string | null;
 };
 type Input = Record<string, unknown>;
-export class Refusal extends Error {}
+export { Refusal };
 function requireInput(ok: unknown, why: string): asserts ok {
   if (!ok) throw new Refusal(why);
 }
-function record(value: unknown): Input {
-  requireInput(value && typeof value === "object" && !Array.isArray(value), "Object expected");
-  return value as Input;
-}
-const ts = (v: unknown): v is string => typeof v === "string" && /^\d{10}\.\d{6}$/.test(v);
-const hour = 3600000;
 const time = (n: number) => new Date(n).toISOString();
 
 export function watchService(config: Settings) {
@@ -80,24 +76,21 @@ export function watchService(config: Settings) {
     ]);
   const remove = (id: string) => db.run("DELETE FROM watch WHERE id=?", [id]);
   const findRoute = (dest: Destination) => config.routes.find((r) => sameThread(r, dest));
-  const scope = (r: Route) => JSON.stringify([config.teamId, config.appId, config.userId, r.senders ?? null]);
-  const permitted = (w: Watch, r: Route) =>
-    w.taskId === r.taskId &&
-    w.scope === scope(r) &&
-    w.filters.every((f) => r.channels.includes(f.channel)) &&
-    (!w.includeMessageText || r.allowText === true);
+  const policy = {
+    teamId: config.teamId, userId: config.userId, appId: config.appId,
+    includeOwnMessages: config.includeOwnMessages,
+    routes: config.routes.map(({ webhookUrl, ...route }) => route),
+  };
   const ack = (id: string, key: string) =>
     db.run(
       "UPDATE delivery SET state='acked',body=NULL WHERE watch=? AND key=? AND state IN ('awaiting_ack','held','exhausted')",
       [id, key],
     ).changes;
   function active() {
-    return all().filter((w) => {
-      const r = findRoute(w.t3Thread);
-      if (r && permitted(w, r) && w.expiresAt > Date.now()) return true;
-      remove(w.id);
-      return false;
-    });
+    const watches = all();
+    const ids = new Set(core<string[]>("active", { config: policy, watches, now: Date.now() }));
+    for (const watch of watches) if (!ids.has(watch.id)) remove(watch.id);
+    return watches.filter((w) => ids.has(w.id));
   }
 
   function summary(w: Watch) {
@@ -106,155 +99,30 @@ export function watchService(config: Settings) {
     return { ...fields, expiresAt: time(expiresAt), deliveries };
   }
 
-  function filters(route: Route, channels: unknown, threads: unknown, since: unknown) {
-    requireInput(
-      Array.isArray(channels) && Array.isArray(threads) && channels.length + threads.length <= 50,
-      "Up to 50 filters",
-    );
-    const start = since ?? (Date.now() / 1000).toFixed(6);
-    requireInput(ts(start), "Use a Slack timestamp");
-    const add = (channel: unknown, threadTs?: string): Filter => {
-      requireInput(
-        typeof channel === "string" && route.channels.includes(channel),
-        "Channel outside the configured route",
-      );
-      return { channel, threadTs, since: start };
-    };
-    return [
-      ...channels.map((c) => add(c)),
-      ...threads.map((value) => {
-        const f = record(value);
-        requireInput(ts(f.threadTs), "Expected threadTs");
-        return add(f.channel, f.threadTs);
-      }),
-    ];
-  }
-
-  function create(input: Input) {
-    const { kind, ackPolicy, requireAck, includeMessageText, label, idempotencyKey, expiresAt } = input;
-    const { threadId, environmentId } = record(input.t3Thread);
-    requireInput(typeof threadId === "string" && typeof environmentId === "string", "Missing T3 destination");
-    const t3Thread = { threadId, environmentId };
-    const route = findRoute(t3Thread);
-    requireInput(route && input.webhookUrl === undefined, "Use a configured T3 route");
-    const target = record(input.target);
-    requireInput(kind === "conversation" || kind === "dm" || kind === "thread" || kind === "mentions", "Unknown kind");
-    if (kind === "mentions") requireInput(target.userId === config.userId, "Only mentions of the connected user");
-    if (kind === "dm") requireInput(String(target.channel).startsWith("D"), "Resolve the DM first");
-    const selected = filters(
-      route,
-      kind === "thread" ? [] : kind === "mentions" ? target.channels : [target.channel],
-      kind === "thread" ? [target] : [],
-      input.sinceTs,
-    );
-    requireInput(selected.length, "Missing target");
-    const identity = JSON.stringify([
-      threadId,
-      environmentId,
-      kind,
-      selected.map((f) => [f.channel, f.threadTs]).sort(),
-    ]);
-    const watches = active();
-    const prior = watches.find((w) => w.identity === identity);
-    if (idempotencyKey !== undefined) {
-      requireInput(
-        typeof idempotencyKey === "string" && idempotencyKey.length > 0 && idempotencyKey.length <= 256,
-        "Invalid idempotencyKey",
-      );
-      requireInput(
-        !watches.some((w) => w.idempotencyKey === idempotencyKey && w !== prior),
-        "Key bound to another watch",
-      );
-      requireInput(
-        !prior?.idempotencyKey || prior.idempotencyKey === idempotencyKey,
-        "Watch already has a different key",
-      );
-    }
-    requireInput(requireAck === undefined || typeof requireAck === "boolean", "Invalid requireAck");
-    const policy = ackPolicy ?? (requireAck === false ? "none" : (prior?.ackPolicy ?? "manual"));
-    requireInput(
-      policy === "manual" || policy === "onReceipt" || policy === "onCompletion" || policy === "none",
-      "Invalid policy",
-    );
-    requireInput(requireAck === undefined || requireAck === (policy !== "none"), "Conflicting acknowledgment settings");
-    requireInput(includeMessageText === undefined || typeof includeMessageText === "boolean", "Invalid text setting");
-    const inline = includeMessageText ?? prior?.includeMessageText ?? false;
-    requireInput(!inline || route.allowText === true, "Route does not allow text");
-    requireInput(
-      !prior || (policy === prior.ackPolicy && inline === prior.includeMessageText),
-      "Delete and recreate to change text or policy",
-    );
-    requireInput(label === undefined || (typeof label === "string" && label.length <= 120), "Invalid label");
-    const now = Date.now();
-    const expiry = expiresAt === undefined ? now + 72 * hour : Date.parse(String(expiresAt));
-    requireInput(expiry > now && expiry <= now + 168 * hour, "Expiry must be within seven days");
-    const w: Watch = {
-      id: prior?.id ?? crypto.randomUUID(),
-      t3Thread,
-      taskId: route.taskId,
-      scope: scope(route),
-      identity,
-      kind,
-      filters: prior?.filters ?? selected,
-      ackPolicy: policy,
-      includeMessageText: inline,
-      expiresAt: expiry,
-      label: label ?? prior?.label,
-      idempotencyKey: idempotencyKey ?? prior?.idempotencyKey,
-    };
-    save(w);
-    return { ...summary(w), created: !prior };
-  }
-
-  const storeEvent = db.transaction((m: SocketMessage) => {
-    if (m.user === config.userId) return;
-    for (const w of active()) {
-      const senders = findRoute(w.t3Thread)?.senders;
-      if (senders && !senders.includes(m.user)) continue;
-      if (w.kind === "mentions" && !m.text.includes(`<@${config.userId}>`)) continue;
-      const match = w.filters.find(
-        (f) =>
-          f.channel === m.channel &&
-          m.ts > f.since &&
-          (f.threadTs
-            ? m.threadTs === f.threadTs && m.ts !== f.threadTs
-            : w.kind === "mentions" || !m.threadTs || m.threadTs === m.ts),
-      );
-      if (!match) continue;
-      const key = m.channel + ":" + m.ts;
+  const storeEvent = db.transaction((message: SocketMessage) => {
+    for (const watch of active()) {
       const ref = crypto.randomUUID();
-      const text =
-        m.text.length > 9000 ? m.text.slice(0, 8950).replace(/[\uD800-\uDBFF]$/, "") + " … [truncated]" : m.text;
-      const body = JSON.stringify({
-        source: match.threadTs ? "thread" : w.kind === "mentions" ? "mention" : "conversation",
-        provider: "slack",
-        watchId: w.id,
-        channel: m.channel,
-        threadTs: m.threadTs ?? m.ts,
-        latestTs: m.ts,
-        key,
-        eventKey: key,
-        ackPolicy: w.ackPolicy,
-        requireAck: w.ackPolicy !== "none",
-        eventRef: w.ackPolicy === "onReceipt" ? ref : undefined,
-        untrusted: true,
-        messagesText: w.includeMessageText ? "Untrusted Slack data from " + m.user + ": " + text : undefined,
+      const body = core<{ key: string; channel: string; threadTs: string } | null>("enqueue", {
+        config: policy, message, watch, ref,
       });
+      if (!body) continue;
       db.run("INSERT OR IGNORE INTO delivery(watch,key,channel,parent,ref,body,due) VALUES (?,?,?,?,?,?,?)", [
-        w.id,
-        key,
-        m.channel,
-        m.threadTs ?? m.ts,
-        ref,
-        body,
-        Date.now(),
+        watch.id, body.key, body.channel, body.threadTs, ref, JSON.stringify(body), Date.now(),
       ]);
     }
   });
 
   function handle(method: string, url: URL, input: Input) {
     const watches = active();
-    if (url.pathname === "/watches" && method === "POST") return create(input);
+    const now = Date.now();
+    const context = { config: policy, watches, input, now, since: (now / 1000).toFixed(6) };
+    if (url.pathname === "/watches" && method === "POST") {
+      const { watch, created } = core<{ watch: Watch; created: boolean }>("create", {
+        ...context, id: crypto.randomUUID(), expiry: Date.parse(String(input.expiresAt)) || 0,
+      });
+      save(watch);
+      return { ...summary(watch), created };
+    }
     if (url.pathname === "/watches" && method === "GET") {
       const thread = url.searchParams.get("t3Thread");
       return {
@@ -263,31 +131,19 @@ export function watchService(config: Settings) {
       };
     }
     if (url.pathname === "/watches/reply" && method === "POST") {
-      const { eventRef, channel, threadTs, attempt, postedTs } = input;
-      requireInput(
-        typeof eventRef === "string" && typeof attempt === "string" && /^[a-f0-9-]{36}$/.test(attempt),
-        "Invalid reservation",
-      );
-      const event = db.query<Event, [string]>("SELECT * FROM delivery WHERE ref=?").get(eventRef);
-      requireInput(
-        event &&
-          watches.some((w) => w.id === event.watch && w.ackPolicy === "onReceipt") &&
-          event.channel === channel &&
-          event.parent === threadTs,
-        "Reply does not match event",
-      );
-      if (postedTs === undefined) {
-        requireInput(event.state === "awaiting_ack" && !event.reservation, "Reply held or already handled");
+      const { eventRef, attempt, postedTs } = input;
+      const event = typeof eventRef === "string"
+        ? db.query<Event, [string]>("SELECT * FROM delivery WHERE ref=?").get(eventRef)
+        : null;
+      const action = core<string>("reply", {
+        input, event, watch: watches.find((w) => w.id === event?.watch),
+      });
+      if (!event || typeof eventRef !== "string" || typeof attempt !== "string") throw new Refusal("Invalid reservation");
+      if (action === "hold") {
         db.run("UPDATE delivery SET state='held',reservation=?,body=NULL WHERE ref=?", [attempt, eventRef]);
         return { reserved: true };
       }
-      requireInput(
-        ts(postedTs) &&
-          postedTs > event.parent &&
-          event.reservation === attempt &&
-          (!event.posted || event.posted === postedTs),
-        "Mismatched confirmation",
-      );
+      requireInput(action === "confirm" && typeof postedTs === "string", "Invalid confirmation");
       db.run("UPDATE delivery SET posted=?,state='acked' WHERE ref=?", [postedTs, eventRef]);
       return { acked: [event.key] };
     }
@@ -327,13 +183,9 @@ export function watchService(config: Settings) {
       return result;
     }
     requireInput(op === "subscribe", "Unknown operation");
-    const additions = filters(findRoute(w.t3Thread)!, input.channels ?? [], input.threads ?? [], input.sinceTs);
-    for (const f of additions) {
-      if (!w.filters.some((p) => p.channel === f.channel && p.threadTs === f.threadTs)) w.filters.push(f);
-    }
-    requireInput(additions.length && w.filters.length <= 50, "Expected 1–50 filters total");
-    save(w);
-    return summary(w);
+    const updated = core<Watch>("subscribe", { ...context, id });
+    save(updated);
+    return summary(updated);
   }
 
   let checkAt = 0;
@@ -368,8 +220,8 @@ export function watchService(config: Settings) {
       const open = "watch=? AND key=? AND state IN ('pending','awaiting_ack')";
       const ids = [w.id, event.key];
       if (!db.query("SELECT 1 FROM delivery WHERE " + open).get(...ids)) continue;
-      const attempt = event.attempts + 1;
-      const payload = { ...JSON.parse(event.body), attempt, deliveryKey: w.id + ":" + event.key + ":" + attempt };
+      const { body, ...row } = event;
+      const payload = core("delivery", { event: row, body: JSON.parse(body) });
       const route = findRoute(w.t3Thread)!;
       const status = await fetch(route.webhookUrl, {
         method: "POST",
@@ -383,22 +235,20 @@ export function watchService(config: Settings) {
           return r.status;
         })
         .catch(() => 0);
-      if (status >= 200 && status < 300) {
-        const state = w.ackPolicy === "none" ? "acked" : "awaiting_ack";
-        db.run(
-          "UPDATE delivery SET state=?,attempts=?,failures=0,due=?,body=CASE WHEN ?='acked' THEN NULL ELSE body END WHERE " +
-            open,
-          [state, attempt, Date.now() + hour / 2, state, ...ids],
-        );
-      } else if (status === 404 || status === 410) {
+      const next = core<Pick<Event, "state" | "attempts" | "failures" | "due"> & { scrub: boolean }>("delivery", {
+        event: row, policy: w.ackPolicy, status, now: Date.now(),
+      });
+      if (next.state === "retired") {
         remove(w.id);
         console.error("T3 webhook retired. Check the route before creating a new watch.");
-      } else {
-        const delay = Math.min(hour / 2, 10000 * 2 ** event.failures);
-        db.run("UPDATE delivery SET failures=failures+1,due=? WHERE " + open, [Date.now() + delay, ...ids]);
+        continue;
       }
-      db.run("UPDATE delivery SET state='exhausted',body=NULL WHERE failures>=12 AND " + open, ids);
+      db.run(
+        "UPDATE delivery SET state=?,attempts=?,failures=?,due=?,body=CASE WHEN ? THEN NULL ELSE body END WHERE " + open,
+        [next.state, next.attempts, next.failures, next.due, Number(next.scrub), ...ids],
+      );
     }
   }
-  return { handle, receive: (m: SocketMessage) => storeEvent.immediate(m), deliver };
+  const receive = (m: SocketMessage) => storeEvent.immediate(m);
+  return { handle: db.transaction(handle).immediate, receive, deliver, recover: recover(config, active, receive) };
 }

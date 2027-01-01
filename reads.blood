@@ -1,0 +1,426 @@
+namespace slack
+
+priv fn optional_text(s: str) -> std.json.Value {
+    if s.is_empty() { .Null } else { .Str(s.clone()) }
+}
+
+priv fn coalesce(a: std.json.Value, b: std.json.Value) -> std.json.Value {
+    if a.is_null() { b.clone() } else { a.clone() }
+}
+
+priv fn bounded_count(input: std.json.Value, key: str, fallback: u64, maximum: u64) -> std.json.Value {
+    let n = field(input, key).as_f64() ?? fallback.to_f64()
+    std.json.Value.from_f64(std.num.clamp(n, 1.0, maximum.to_f64()))
+}
+
+priv fn read_request(kind: str, input: std.json.Value) -> std.json.Value fails { Refusal } {
+    let plan = std.json.object()
+    let params = std.json.object()
+    let method: str = match kind {
+        "channels" => {
+            let types = if flag(input, "includePrivate") { "public_channel,private_channel" } else { "public_channel" }
+            params.push("types", .Str(types))
+            params.push("exclude_archived", .Bool(!flag(input, "includeArchived")))
+            params.push("limit", std.json.Value.from_u64(1000))
+            plan.push("pages", std.json.Value.from_u64(20))
+            plan.push("sort", .Str("name"))
+            plan.push("first", .Str(channel_fragment(input)))
+            if flag(input, "onlyMember") { "users.conversations" } else { "conversations.list" }
+        },
+        "users" => {
+            params.push("limit", std.json.Value.from_u64(500))
+            plan.push("pages", std.json.Value.from_u64(20))
+            "users.list"
+        },
+        "dm" => {
+            let id = string(input, "userId")
+            require(valid_id(id, "UW", 3), "userId must be a Slack user ID such as U123, got \"$id\".")?
+            params.push("types", .Str("im"))
+            params.push("limit", std.json.Value.from_u64(1000))
+            plan.push("pages", std.json.Value.from_u64(20))
+            "conversations.list"
+        },
+        "scheduled" => {
+            if has(input, "channel") { params.push("channel", field(input, "channel")) }
+            params.push("limit", std.json.Value.from_u64(100))
+            plan.push("pages", std.json.Value.from_u64(10))
+            plan.push("sort", .Str("postAt"))
+            "chat.scheduledMessages.list"
+        },
+        "history" => {
+            params.push("channel", field(input, "channel"))
+            params.push("limit", bounded_count(input, "limit", 20, 200))
+            for key in ["oldest", "latest", "cursor"] {
+                if has(input, key) { params.push(key, field(input, key)) }
+            }
+            "conversations.history"
+        },
+        "thread" => {
+            params.push("channel", field(input, "channel"))
+            params.push("ts", field(input, "threadTs"))
+            params.push("limit", bounded_count(input, "limit", 50, 200))
+            "conversations.replies"
+        },
+        "search" => {
+            params.push("query", field(input, "query"))
+            params.push("count", bounded_count(input, "count", 20, 100))
+            params.push("page", coalesce(field(input, "page"), std.json.Value.from_u64(1)))
+            params.push("sort", .Str("timestamp"))
+            "search.messages"
+        },
+        "user" | "presence" => {
+            let ids = field(input, "ids")
+            let requests: Vec<std.json.Value> = []
+            for i in 0..std.num.min(ids.len(), 50) {
+                let req = std.json.object()
+                req.push("user", ids.at(i) ?? .Null)
+                requests.push(req.finish())
+            }
+            plan.push("batch", list(requests))
+            if kind == "user" { "users.info" } else { "users.getPresence" }
+        },
+        "info" => {
+            params.push("channel", field(input, "channel"))
+            plan.push("allowError", .Str("channel_not_found"))
+            "conversations.info"
+        },
+        "identity" => {
+            plan.push("httpMethod", .Str("POST"))
+            "auth.test"
+        },
+        "download" => {
+            let file = string(input, "file")
+            require(valid_id(file, "F", 3), "file must be a Slack file id such as F0123ABCD, got \"$file\".")?
+            if has(input, "thumbnail") {
+                let sizes: Vec<u64> = [64, 80, 160, 360, 480, 720, 800, 960, 1024]
+                let size = field(input, "thumbnail").encode()
+                require(sizes.contains(number(input, "thumbnail")), "thumbnail must be one of 64, 80, 160, 360, 480, 720, 800, 960, 1024, got $size.")?
+            }
+            params.push("file", .Str(file))
+            "files.info"
+        },
+        "confirm" => {
+            let thread = string(input, "threadTs")
+            let start = field(input, "startedAtSeconds").as_f64() ?? 0.0
+            params.push("channel", field(input, "channel"))
+            if !thread.is_empty() { params.push("ts", .Str(thread.clone())) }
+            // Account for clock skew between the worker and Slack.
+            params.push("oldest", .Str(std.text.fmt_f64_fixed(start - 120.0, 6)))
+            params.push("limit", std.json.Value.from_u64(if thread.is_empty() { 100 } else { 200 }))
+            plan.push("timeoutMs", std.json.Value.from_u64(15000))
+            if thread.is_empty() { "conversations.history" } else { "conversations.replies" }
+        },
+        _ => fail Refusal { message: "Unknown read request" },
+    }
+    plan.push("method", .Str(method))
+    plan.push("params", params.finish())
+    plan.finish()
+}
+
+priv fn compact_file(file: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push("id", .Str(string(file, "id")))
+    out.push("name", coalesce(field(file, "name"), field(file, "title")))
+    out.push("mimetype", field(file, "mimetype"))
+    out.push("permalink", field(file, "permalink"))
+    out.finish()
+}
+
+priv fn compact_message(message: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    out.push("ts", .Str(string(message, "ts")))
+    out.push("threadTs", field(message, "thread_ts"))
+    out.push("user", coalesce(field(message, "user"), coalesce(field(message, "bot_id"), field(message, "username"))))
+    out.push("text", .Str(string(message, "text")))
+    out.push("replyCount", std.json.Value.from_u64(number(message, "reply_count")))
+    out.push("subtype", field(message, "subtype"))
+    let files: Vec<std.json.Value> = []
+    if field(message, "files") is .List { items } {
+        for file in items.view_of() { files.push(compact_file(file)) }
+    }
+    out.push("files", list(files))
+    out.finish()
+}
+
+priv fn compact_user(user: std.json.Value) -> std.json.Value {
+    let out = std.json.object()
+    let profile = field(user, "profile")
+    out.push("id", .Str(string(user, "id")))
+    out.push("handle", .Str(string(user, "name")))
+    out.push("realName", field(profile, "real_name"))
+    out.push("displayName", optional_text(string(profile, "display_name")))
+    out.push("email", field(profile, "email"))
+    out.push("isBot", .Bool(flag(user, "is_bot")))
+    out.push("deleted", .Bool(flag(user, "deleted")))
+    out.finish()
+}
+
+priv fn next_cursor(body: std.json.Value) -> str {
+    string(field(body, "response_metadata"), "next_cursor")
+}
+
+priv fn read_result(kind: str, body: std.json.Value, params: std.json.Value) -> std.json.Value fails { Refusal } {
+    let out = std.json.object()
+    match kind {
+        "history" | "thread" => {
+            let messages: Vec<std.json.Value> = []
+            if field(body, "messages") is .List { items } {
+                for message in items.view_of() { messages.push(compact_message(message)) }
+            }
+            out.push("messages", list(messages))
+            if kind == "history" { out.push("nextCursor", optional_text(next_cursor(body))) }
+        },
+        "search" => {
+            let matches: Vec<std.json.Value> = []
+            if field(field(body, "messages"), "matches") is .List { items } {
+                for item in items.view_of() {
+                    let row = std.json.object()
+                    row.push("channel", field(field(item, "channel"), "name"))
+                    row.push("ts", .Str(string(item, "ts")))
+                    row.push("user", coalesce(field(item, "username"), field(item, "user")))
+                    row.push("text", .Str(string(item, "text")))
+                    row.push("permalink", field(item, "permalink"))
+                    matches.push(row.finish())
+                }
+            }
+            return list(matches)
+        },
+        "user" => return compact_user(field(body, "user")),
+        "presence" => {
+            out.push("id", field(params, "user"))
+            out.push("presence", .Str(string(body, "presence")))
+        },
+        "info" => {
+            let channel = field(body, "channel")
+            let group = flag(channel, "is_mpim")
+            out.push("isMember", .Bool(flag(channel, "is_member") || flag(channel, "is_im") || group))
+            out.push("isGroupDm", .Bool(group))
+        },
+        "identity" => {
+            out.push("userId", .Str(string(body, "user_id")))
+            out.push("user", .Str(string(body, "user")))
+            out.push("team", .Str(string(body, "team")))
+            out.push("teamId", .Str(string(body, "team_id")))
+            out.push("url", .Str(string(body, "url")))
+        },
+        _ => fail Refusal { message: "Unknown read result" },
+    }
+    out.finish()
+}
+
+priv fn channel_fragment(input: std.json.Value) -> str {
+    let name = string(input, "name")
+    std.text.lower(std.text.strip_prefix(name, "#") ?? name)
+}
+
+priv fn scheduled_row(message: std.json.Value) -> std.json.Value fails { Refusal } {
+    let post = field(message, "post_at")
+    let seconds = post.as_u64() ?? (std.num.parse_u64(post.as_str() ?? "") ?? std.u64.MAX)
+    require(seconds <= 9223372036, "Invalid time value")?
+    let iso = std.time.format_rfc3339(std.time.Timestamp { ns: seconds.to_i64() * 1000000000 })
+    let text = string(message, "text")
+    let units = std.utf16.utf8_to_utf16(text)
+    let preview = if units.len() <= 200 { text } else { std.utf16.utf16_to_utf8_lossy(units[0..200]) }
+    let row = std.json.object()
+    row.push("scheduledMessageId", .Str(string(message, "id")))
+    row.push("channel", .Str(string(message, "channel_id")))
+    row.push("postAt", .Str(iso.replace("Z", ".000Z")))
+    row.push("textPreview", .Str(preview))
+    row.finish()
+}
+
+priv fn read_page(kind: str, input: std.json.Value, body: std.json.Value) -> std.json.Value fails { Refusal } {
+    let page = std.json.object()
+    let rows: Vec<std.json.Value> = []
+    let cursor = next_cursor(body)
+    match kind {
+        "channels" => {
+            let wanted = channel_fragment(input)
+            if field(body, "channels") is .List { items } {
+                for channel in items.view_of() {
+                    let name = string(channel, "name")
+                    if !std.text.lower(name).contains(wanted) { continue }
+                    let row = std.json.object()
+                    row.push("id", .Str(string(channel, "id")))
+                    row.push("name", .Str(name))
+                    row.push("isPrivate", .Bool(flag(channel, "is_private")))
+                    row.push("isMember", .Bool(flag(channel, "is_member") || flag(input, "onlyMember")))
+                    row.push("isArchived", .Bool(flag(channel, "is_archived")))
+                    rows.push(row.finish())
+                }
+            }
+        },
+        "users" => {
+            let name = string(input, "name")
+            let wanted = std.text.lower(std.text.strip_prefix(name, "@") ?? name)
+            if field(body, "members") is .List { items } {
+                for member in items.view_of() {
+                    if flag(member, "deleted") || (flag(member, "is_bot") && !flag(input, "includeBots")) { continue }
+                    let user = compact_user(member)
+                    let words: Vec<str> = []
+                    for key in ["handle", "realName", "displayName", "email"] {
+                        let value = string(user, key)
+                        if !value.is_empty() { words.push(value) }
+                    }
+                    if std.text.lower(std.text.join(words, " ")).contains(wanted) { rows.push(user) }
+                }
+            }
+        },
+        "dm" => {
+            let id = string(input, "userId")
+            let result = std.json.object()
+            if field(body, "channels") is .List { items } {
+                for channel in items.view_of() {
+                    if string(channel, "user") == id && !flag(channel, "is_user_deleted") {
+                        result.push("channel", .Str(string(channel, "id")))
+                        page.push("result", result.finish())
+                        return page.finish()
+                    }
+                }
+            }
+            if cursor.is_empty() || flag(input, "last") {
+                result.push("channel", .Null)
+                page.push("result", result.finish())
+                return page.finish()
+            }
+        },
+        "scheduled" => {
+            if field(body, "scheduled_messages") is .List { items } {
+                for message in items.view_of() { rows.push(scheduled_row(message)?) }
+            }
+        },
+        _ => fail Refusal { message: "Unknown read page" },
+    }
+    page.push("items", list(rows))
+    page.push("cursor", optional_text(cursor))
+    page.finish()
+}
+
+priv fn read_scopes(data: std.json.Value) -> std.json.Value {
+    let scopes: Vec<str> = []
+    for raw in string(data, "header").split(",") {
+        let scope = raw.trim()
+        if !scope.is_empty() { scopes.push(scope) }
+    }
+    scopes.sort()
+    let missing: Vec<std.json.Value> = []
+    if field(data, "required") is .List { items } {
+        for scope in items.view_of() {
+            if !scopes.contains(scope.as_str() ?? "") { missing.push(scope.clone()) }
+        }
+    }
+    let out = std.json.object()
+    out.push("scopes", list(scopes.map { s => std.json.Value.Str(s.clone()) }))
+    out.push("missing", list(missing))
+    out.finish()
+}
+
+priv fn confirm_share(data: std.json.Value) -> std.json.Value fails { Refusal } {
+    let ids: Vec<str> = []
+    if field(data, "fileIds") is .List { items } {
+        for id in items.view_of() { ids.push(id.as_str() ?? "") }
+    }
+    let channel = string(data, "channel")
+    let thread = string(data, "threadTs")
+    let source = if thread.is_empty() { "channels.history" } else { "channels.history or channels.thread" }
+    let files = std.text.join(ids, ", ")
+    if has(data, "reason") {
+        let reason = string(data, "reason")
+        fail Refusal { message: "Slack accepted $files for $channel, but reading the conversation back to confirm the share failed: $reason Read $source before retrying, so the file is not posted twice." }
+    }
+    let result = std.json.object()
+    if field(data, "messages") is .List { items } {
+        for message in items.view_of() {
+            if field(message, "files") is .List { items: attached } {
+                let found = false
+                for file in attached.view_of() {
+                    if ids.contains(string(file, "id")) { found = true }
+                }
+                if !found { continue }
+                let ts = string(message, "ts")
+                if ts.is_empty() { break }
+                result.push("ts", .Str(ts))
+                result.push("message", message)
+                return result.finish()
+            }
+        }
+    }
+    if number(data, "remainingMs") >= 1500 {
+        result.push("delayMs", std.json.Value.from_u64(1500))
+        return result.finish()
+    }
+    let pronoun = if ids.len() > 1 { "them" } else { "it" }
+    let location = if thread.is_empty() { channel } else { "$channel thread $thread" }
+    fail Refusal { message: "Slack accepted $files and answered ok, but no message carrying $pronoun appeared in $location within 15 seconds, so the file was uploaded but not shared. Slack shares asynchronously and reports no error when the share fails. Known cause: alt text on a non-image file, which files.startUpload no longer sends. Other causes: the file failed processing (for example bytes that do not match the file name's type) or the conversation does not accept files. Check $source before retrying, in case Slack posts it late, then start a new upload." }
+}
+
+priv const DOWNLOAD_LIMIT: u64 = 20971520
+
+priv fn download_source(input: std.json.Value, info: std.json.Value) -> std.json.Value fails { Refusal } {
+    let file = string(input, "file")
+    let mime = field(info, "mimetype").as_str() ?? "application/octet-stream"
+    let thumbnail = number(input, "thumbnail")
+    let source = if has(input, "thumbnail") {
+        field(info, "thumb_$thumbnail")
+    } else {
+        coalesce(field(info, "url_private_download"), field(info, "url_private"))
+    }
+    if !source.is_str() {
+        if has(input, "thumbnail") {
+            fail Refusal { message: "Slack has no ${thumbnail}px thumbnail for $file ($mime). Thumbnails exist only for images, at sizes up to the original's." }
+        }
+        fail Refusal { message: "Slack gives no download URL for $file ($mime); it may be an external file such as a Google Drive link." }
+    }
+    let out = std.json.object()
+    out.push("source", source)
+    out.push("name", .Str(field(info, "name").as_str() ?? file))
+    out.push("fileType", .Str(mime))
+    out.push("size", field(info, "size"))
+    out.finish()
+}
+
+priv fn authorize_download(data: std.json.Value) -> std.json.Value fails { Refusal } {
+    let file = string(data, "file")
+    let host = string(data, "host")
+    require(string(data, "protocol") == "https:" && host == "files.slack.com" && !flag(data, "credentials"),
+        "Slack points $file at $host, not files.slack.com, so the token is not sent there.")?
+    let size = field(data, "size")
+    if !has(data, "thumbnail") && (size.as_f64() ?? 0.0) > DOWNLOAD_LIMIT.to_f64() {
+        let hint = if string(data, "fileType").starts_with("image/") { " Pass thumbnail for a smaller copy." } else { "" }
+        fail Refusal { message: "$file is ${size.encode()} bytes, over the ${DOWNLOAD_LIMIT}-byte download limit.$hint" }
+    }
+    std.json.Value.from_u64(DOWNLOAD_LIMIT)
+}
+
+priv fn download_media(data: std.json.Value) -> std.json.Value fails { Refusal } {
+    let file = string(data, "file")
+    let status = number(data, "status")
+    require(status == 200, "Slack answered HTTP $status for the bytes of $file.")?
+    let file_type = string(data, "fileType")
+    let content_type = std.text.ascii_lower_str(string(data, "contentType").split(";")[0].trim())
+    require(content_type != "text/html" || file_type == "text/html",
+        "Slack answered with a web page instead of ${file}: the token lacks files:read or cannot see this file.")?
+    let mime = if has(data, "thumbnail") && has(data, "contentType") { content_type } else { file_type }
+    let image = match mime {
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp" => true,
+        _ => false,
+    }
+    let out = std.json.object()
+    out.push("image", .Bool(image))
+    out.push("mimeType", .Str(mime))
+    out.finish()
+}
+
+pub fn reads(op: str, data: std.json.Value) -> std.json.Value fails { Refusal } {
+    match op {
+        "read.request" => read_request(string(data, "kind"), field(data, "input"))?,
+        "read.page" => read_page(string(data, "kind"), field(data, "input"), field(data, "body"))?,
+        "read.result" => read_result(string(data, "kind"), field(data, "body"), field(data, "params"))?,
+        "read.scopes" => read_scopes(data),
+        "read.confirm" => confirm_share(data)?,
+        "read.download" => download_source(field(data, "input"), field(data, "info"))?,
+        "read.authorize" => authorize_download(data)?,
+        "read.media" => download_media(data)?,
+        _ => fail Refusal { message: "Unknown read operation" },
+    }
+}

@@ -1,0 +1,92 @@
+namespace slack
+
+pub struct Refusal {
+    pub message: str
+}
+
+pub fn require(ok: bool, message: str) fails { Refusal } {
+    if !ok { fail Refusal { message: message.clone() } }
+}
+
+pub fn field(v: std.json.Value, key: str) -> std.json.Value {
+    v.get(key) ?? .Null
+}
+
+pub fn string(v: std.json.Value, key: str) -> str {
+    field(v, key).as_str() ?? ""
+}
+
+pub fn number(v: std.json.Value, key: str) -> u64 {
+    field(v, key).as_u64() ?? 0
+}
+
+pub fn flag(v: std.json.Value, key: str) -> bool {
+    field(v, key).as_bool() ?? false
+}
+
+pub fn has(v: std.json.Value, key: str) -> bool {
+    v.get_view(key).is_some()
+}
+
+pub fn list(xs: Vec<std.json.Value>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for x in xs { items.push(x.clone()) }
+    .List { items }
+}
+
+pub fn timestamp(s: str) -> bool {
+    if s.len() != 17 || s.byte(10) != 46 { return false }
+    for i in 0..s.len() {
+        if i != 10 && !std.text.is_ascii_digit(s.byte(i)) { return false }
+    }
+    true
+}
+
+pub fn valid_id(s: str, prefixes: str, min: u64) -> bool {
+    if s.is_empty() || s.len() < min || !std.text.is_ascii_upper(s.byte(0)) { return false }
+    if !prefixes.contains(s[0..1]) { return false }
+    for i in 1..s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_upper(b) && !std.text.is_ascii_digit(b) { return false }
+    }
+    true
+}
+
+priv fn dispatch(op: str, data: std.json.Value) -> std.json.Value fails { Refusal } {
+    if op.starts_with("read.") { return reads(op, data)? }
+    if op.starts_with("recover.") { return recovery(op, data)? }
+    match op {
+        "post" | "update" | "startUpload" | "finishUpload" | "addReaction" | "removeReaction" => outbound(op, data)?,
+        "active" | "create" | "subscribe" => lifecycle(op, data)?,
+        "delivery" => delivery(data)?,
+        "reply" => reply(data)?,
+        "identity" => {
+            require(valid_id(string(data, "user_id"), "UW", 2) && valid_id(string(data, "team_id"), "T", 2), "Invalid Slack identity")?
+            .Bool(true)
+        },
+        _ => intake(op, data)?,
+    }
+}
+
+priv fn evaluate(request: std.json.Value) -> std.json.Value {
+    let reply = std.json.object()
+    let value = dispatch(string(request, "op"), field(request, "data")) catch {
+        Refusal { message } => {
+            reply.push("error", .Str(message))
+            return reply.finish()
+        },
+    }
+    reply.push("value", value)
+    reply.finish()
+}
+
+@export("slack_call")
+pub fn call(input: [u8], mut output: [u8]) -> u32 {
+    let request = std.json.Value.parse_bytes(input) catch { std.json.Bad { .. } => return 0 }
+    let encoded = evaluate(request).encode()
+    if encoded.len() > std.u32.MAX.to_u64() { return 0 }
+    if encoded.len() <= output.len() {
+        let _ = std.slice.copy_from(mut output, encoded)
+    }
+    encoded.len().to_u32()
+}

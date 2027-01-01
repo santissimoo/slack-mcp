@@ -1,0 +1,110 @@
+namespace slack
+
+priv struct RecoveryTarget {
+    key: str
+    channel: str
+    thread: str
+    since: str
+}
+
+priv fn recovery_plan(data: std.json.Value) -> std.json.Value fails { Refusal } {
+    let .List { items } = field(data, "filters") else { fail Refusal { message: "Expected watch filters" } }
+    let targets: Vec<RecoveryTarget> = []
+    for f in items.view_of() {
+        let channel = string(f, "channel")
+        let thread = string(f, "threadTs")
+        let since = string(f, "since")
+        require(valid_id(channel, "CDG", 3) && timestamp(since) &&
+            (!has(f, "threadTs") || timestamp(thread)), "Invalid recovery filter")?
+        targets.push(RecoveryTarget { key: "$channel:$thread", channel, thread, since })
+    }
+    // Stable sorts put the earliest subscription first for each shared read.
+    targets.sort_by_key { t => t.since.clone() }
+    targets.sort_by_key { t => t.key.clone() }
+    let state = field(data, "state")
+    let keys: Vec<std.json.Value> = []
+    let channels: Vec<std.json.Value> = []
+    let threads: Vec<std.json.Value> = []
+    let previous = ""
+    for t in targets {
+        if previous == t.key { continue }
+        previous = t.key.clone()
+        keys.push(.Str(t.key.clone()))
+        let saved = field(state, t.key)
+        let params = std.json.object()
+        params.push("channel", .Str(t.channel.clone()))
+        params.push("oldest", .Str(t.since.clone()))
+        params.push("limit", .Str("100"))
+        if !t.thread.is_empty() { params.push("ts", .Str(t.thread.clone())) }
+        if string(saved, "since") == t.since && !string(saved, "cursor").is_empty() {
+            params.push("cursor", field(saved, "cursor"))
+        }
+        let read = std.json.object()
+        read.push("key", .Str(t.key.clone()))
+        read.push("params", params.finish())
+        read.push("last", std.json.Value.from_u64(number(saved, "last")))
+        read.push("pages", std.json.Value.from_u64(4))
+        if t.thread.is_empty() { channels.push(read.finish()) } else { threads.push(read.finish()) }
+    }
+    channels.sort_by_key { r => string(field(r, "params"), "oldest") }
+    channels.sort_by_key { r => number(r, "last") }
+    threads.sort_by_key { r => string(field(r, "params"), "oldest") }
+    threads.sort_by_key { r => number(r, "last") }
+    for i in 0..std.num.min(10, threads.len()) { channels.push(threads[i].clone()) }
+    let plan = std.json.object()
+    plan.push("keys", list(keys))
+    plan.push("reads", list(channels))
+    plan.finish()
+}
+
+priv fn recovered_message(m: std.json.Value, params: std.json.Value) -> std.json.Value {
+    if string(m, "type") != "message" || has(m, "bot_id") || has(m, "bot_profile") ||
+        has(m, "app_id") || flag(m, "is_bot") || flag(m, "hidden") || has(m, "edited") ||
+        has(m, "deleted_ts") || flag(m, "deleted") { return .Null }
+    let subtype = field(m, "subtype")
+    if !subtype.is_null() && subtype != .Str("thread_broadcast") && subtype != .Str("file_share") { return .Null }
+    let channel = string(params, "channel")
+    let user = string(m, "user")
+    let ts = string(m, "ts")
+    let thread = string(m, "thread_ts")
+    if user == "USLACKBOT" || !valid_id(user, "UW", 2) || !timestamp(ts) ||
+        std.text.cmp(ts, string(params, "oldest")) != .Greater ||
+        (has(m, "channel") && string(m, "channel") != channel) ||
+        (has(m, "thread_ts") && !timestamp(thread)) { return .Null }
+    // The replies API can include the parent, even when it predates oldest.
+    if has(params, "ts") && (thread != string(params, "ts") || ts == thread) { return .Null }
+    let event = std.json.object()
+    event.push("channel", .Str(channel.clone()))
+    event.push("ts", .Str(ts.clone()))
+    event.push("threadTs", field(m, "thread_ts"))
+    event.push("user", .Str(user))
+    event.push("text", .Str(string(m, "text")))
+    event.push("subtype", subtype)
+    event.push("eventId", .Str("$channel:$ts"))
+    event.finish()
+}
+
+priv fn recovery_page(data: std.json.Value) -> std.json.Value fails { Refusal } {
+    let params = field(data, "params")
+    let body = field(data, "body")
+    let .List { items } = field(body, "messages") else { fail Refusal { message: "Missing recovery messages" } }
+    let messages: Vec<std.json.Value> = []
+    for m in items.view_of() {
+        let event = recovered_message(m, params)
+        if !event.is_null() { messages.push(move event) }
+    }
+    let cursor = string(field(body, "response_metadata"), "next_cursor")
+    require(!flag(body, "has_more") || !cursor.is_empty(), "Missing recovery cursor")?
+    let page = std.json.object()
+    page.push("messages", list(messages))
+    page.push("cursor", .Str(cursor))
+    page.finish()
+}
+
+pub fn recovery(op: str, data: std.json.Value) -> std.json.Value fails { Refusal } {
+    match op {
+        "recover.plan" => recovery_plan(data)?,
+        "recover.page" => recovery_page(data)?,
+        _ => fail Refusal { message: "Unknown recovery operation" },
+    }
+}

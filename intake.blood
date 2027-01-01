@@ -1,0 +1,125 @@
+namespace slack
+
+priv fn socket_authorized(payload: std.json.Value, config: std.json.Value) -> bool {
+    if field(payload, "team_id") != field(config, "teamId") ||
+        field(payload, "api_app_id") != field(config, "appId") { return false }
+    let .List { items } = field(payload, "authorizations") else { return false }
+    items.view_of().any { a =>
+        field(a, "user_id") == field(config, "userId") && field(a, "is_bot") == .Bool(false)
+    }
+}
+
+priv fn socket_message(envelope: std.json.Value) -> std.json.Value {
+    let payload = field(envelope, "payload")
+    let event = field(payload, "event")
+    if string(envelope, "type") != "events_api" || string(event, "type") != "message" ||
+        has(event, "bot_id") || has(event, "bot_profile") || flag(event, "hidden") || has(event, "edited") {
+        return .Null
+    }
+    let subtype = field(event, "subtype")
+    if !subtype.is_null() && subtype != .Str("thread_broadcast") && subtype != .Str("file_share") { return .Null }
+    let channel = string(event, "channel")
+    let ts = string(event, "ts")
+    let user = string(event, "user")
+    if !valid_id(channel, "CDG", 2) || !timestamp(ts) || !valid_id(user, "UW", 2) { return .Null }
+    let thread = string(event, "thread_ts")
+    if has(event, "thread_ts") && !timestamp(thread) { return .Null }
+    let message = std.json.object()
+    message.push("channel", .Str(channel.clone()))
+    message.push("ts", .Str(ts.clone()))
+    message.push("threadTs", field(event, "thread_ts"))
+    message.push("user", .Str(user))
+    message.push("text", .Str(string(event, "text")))
+    message.push("subtype", subtype)
+    message.push("eventId", .Str(field(payload, "event_id").as_str() ?? "$channel:$ts"))
+    message.finish()
+}
+
+priv fn text_excerpt(text: str) -> str {
+    if std.text.utf16_count(text, .Some(9001)) <= 9000 { return text.clone() }
+    let units: u64 = 0
+    for (i, c) in text.char_indices() {
+        units += if c > 65535 { 2 } else { 1 }
+        if units > 8950 { return "${text[0..i]} … [truncated]" }
+    }
+    text.clone()
+}
+
+priv fn matched_source(w: std.json.Value, message: std.json.Value, config: std.json.Value) -> str {
+    let user = string(message, "user")
+    let owner = string(config, "userId")
+    let mentions = string(w, "kind") == "mentions"
+    if user == owner && (mentions || !flag(config, "includeOwnMessages")) { return "" }
+    let route = find_route(config, field(w, "t3Thread"))
+    if field(route, "senders") is .List { items } {
+        if !(items.view_of().any { id => id == .Str(user.clone()) }) { return "" }
+    }
+    let text = string(message, "text")
+    let lower = std.text.ascii_lower_str(text.trim())
+    let lines = lower.split("\n")
+    let line = lines[lines.len() - 1]
+    if line.starts_with("— ") && line.contains(", ") && line.ends_with(" agent") { return "" }
+    if mentions && !text.contains("<@$owner>") && !text.contains("<@$owner|") { return "" }
+    let ts = string(message, "ts")
+    let parent = string(message, "threadTs")
+    let .List { items } = field(w, "filters") else { return "" }
+    for f in items.view_of() {
+        if field(f, "channel") != field(message, "channel") || std.text.cmp(ts, string(f, "since")) != .Greater { continue }
+        let thread = string(f, "threadTs")
+        if !thread.is_empty() {
+            if parent == thread && ts != thread { return "thread" }
+        } else if mentions { return "mention" }
+        else if parent.is_empty() || parent == ts { return "conversation" }
+    }
+    ""
+}
+
+priv fn enqueue(data: std.json.Value) -> std.json.Value {
+    let message = field(data, "message")
+    let w = field(data, "watch")
+    let source = matched_source(w, message, field(data, "config"))
+    if source.is_empty() { return .Null }
+    let channel = string(message, "channel")
+    let ts = string(message, "ts")
+    let key = "$channel:$ts"
+    let policy = string(w, "ackPolicy")
+    let body = std.json.object()
+    body.push("source", .Str(source))
+    body.push("provider", .Str("slack"))
+    body.push("watchId", field(w, "id"))
+    body.push("channel", .Str(channel))
+    body.push("threadTs", .Str(field(message, "threadTs").as_str() ?? ts.clone()))
+    body.push("latestTs", .Str(ts))
+    body.push("key", .Str(key.clone()))
+    body.push("eventKey", .Str(key))
+    body.push("ackPolicy", .Str(policy.clone()))
+    body.push("requireAck", .Bool(policy != "none"))
+    if policy == "onReceipt" { body.push("eventRef", field(data, "ref")) }
+    body.push("untrusted", .Bool(true))
+    if flag(w, "includeMessageText") {
+        let user = string(message, "user")
+        let excerpt = text_excerpt(string(message, "text"))
+        body.push("messagesText", .Str("Untrusted Slack data from $user: $excerpt"))
+    }
+    body.finish()
+}
+
+priv fn intake(op: str, data: std.json.Value) -> std.json.Value fails { Refusal } {
+    match op {
+        "access" => .Bool(flag(data, "authenticated") && string(data, "host") == "127.0.0.1:4799" &&
+            !flag(data, "browser") && field(data, "team") == field(data, "teamId") && field(data, "user") == field(data, "userId")),
+        "socket" => {
+            let envelope = field(data, "envelope")
+            let authorized = string(envelope, "type") == "events_api" &&
+                socket_authorized(field(envelope, "payload"), field(data, "config"))
+            let result = std.json.object()
+            result.push("authorized", .Bool(authorized))
+            result.push("message", if authorized { socket_message(envelope) } else { .Null })
+            result.finish()
+        },
+        "message" => socket_message(data),
+        "enqueue" => enqueue(data),
+        "reconnect" => std.json.Value.from_u64(backoff(number(data, "failures"), 1000, 60000)),
+        _ => fail Refusal { message: "Unknown intake operation" },
+    }
+}

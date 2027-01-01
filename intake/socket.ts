@@ -1,3 +1,4 @@
+import { core } from "../executor-app/core";
 export type SocketMessage = {
   channel: string;
   ts: string;
@@ -33,38 +34,8 @@ type Envelope = {
   };
 };
 
-const humanSubtypes = new Set<string | null>([null, "thread_broadcast", "file_share"]);
-const slackTsFormat = /^\d{10}\.\d{6}$/;
-const conversationIdFormat = /^[CDG][A-Z0-9]+$/;
-const userIdFormat = /^[UW][A-Z0-9]+$/;
-
-// Bots, edits (`message_changed`), deletes and anything that is not a plain human message are dropped here, before any wake.
 export function socketMessage(envelope: Envelope): SocketMessage | null {
-  if (envelope.type !== "events_api") return null;
-  const event = envelope.payload?.event;
-  if (event?.type !== "message" || event.bot_id || event.hidden || event.edited) return null;
-  const subtype = event.subtype ?? null;
-  if (!humanSubtypes.has(subtype)) return null;
-  const { channel, ts, user } = event;
-  if (
-    !channel ||
-    !conversationIdFormat.test(channel) ||
-    !ts ||
-    !slackTsFormat.test(ts) ||
-    !user ||
-    !userIdFormat.test(user)
-  )
-    return null;
-  const threadTs = event.thread_ts && slackTsFormat.test(event.thread_ts) ? event.thread_ts : null;
-  return {
-    channel,
-    ts,
-    threadTs,
-    user,
-    text: event.text ?? "",
-    subtype,
-    eventId: envelope.payload?.event_id ?? `${channel}:${ts}`,
-  };
+  return core<SocketMessage | null>("message", envelope);
 }
 
 export type SocketHealth = {
@@ -94,8 +65,6 @@ export type SocketDeps = {
   log: (line: string) => void;
 };
 
-const reconnectFloorMs = 1_000;
-const reconnectCapMs = 60_000;
 // Slack warns about 10 s before a refresh; the replacement opens first and the old socket closes after this overlap.
 const refreshOverlapMs = 5_000;
 // The backoff resets only after a socket stayed up this long, so a socket that opens and drops at once cannot loop every second.
@@ -117,7 +86,7 @@ export function holdSlackSocket(deps: SocketDeps) {
   let failures = 0;
   const retry = () => {
     socketHealth.reconnects++;
-    setTimeout(connect, Math.min(reconnectCapMs, reconnectFloorMs * 2 ** failures++));
+    setTimeout(connect, core<number>("reconnect", { failures: failures++ }));
   };
   async function connect() {
     try {
@@ -175,16 +144,11 @@ export function holdSlackSocket(deps: SocketDeps) {
             setTimeout(() => socket.close(), refreshOverlapMs);
             return;
           }
-          if (
-            envelope.type === "events_api" &&
-            envelope.payload?.team_id === deps.teamId &&
-            envelope.payload.api_app_id === deps.appId &&
-            envelope.payload.authorizations?.some((a) => a.user_id === deps.userId && a.is_bot === false)
-          ) {
-            socketHealth.lastEventAt = Date.now();
-            const message = socketMessage(envelope);
-            if (message) deps.onMessage(message);
-          }
+          const { authorized, message } = core<{ authorized: boolean; message: SocketMessage | null }>("socket", {
+            envelope, config: { teamId: deps.teamId, appId: deps.appId, userId: deps.userId },
+          });
+          if (authorized) socketHealth.lastEventAt = Date.now();
+          if (message) deps.onMessage(message);
           if (envelope.envelope_id) socket.send(JSON.stringify({ envelope_id: envelope.envelope_id }));
         } catch (error) {
           socketHealth.lastError = "event handling failed";

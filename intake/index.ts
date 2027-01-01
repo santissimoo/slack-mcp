@@ -1,3 +1,4 @@
+import { core } from "../executor-app/core";
 import { timingSafeEqual } from "node:crypto";
 import { settings } from "./config";
 import { holdSlackSocket } from "./socket";
@@ -23,15 +24,11 @@ Bun.serve({
   async fetch(request) {
     const h = request.headers;
     const auth = Buffer.from(h.get("authorization") ?? "");
-    if (
-      h.get("host") !== "127.0.0.1:4799" ||
-      h.has("origin") ||
-      h.has("sec-fetch-site") ||
-      h.get("x-slack-team") !== config.teamId ||
-      h.get("x-slack-user") !== config.userId ||
-      auth.length !== bearer.length ||
-      !timingSafeEqual(auth, bearer)
-    )
+    if (!core<boolean>("access", {
+      host: h.get("host"), browser: h.has("origin") || h.has("sec-fetch-site"),
+      team: h.get("x-slack-team"), teamId: config.teamId, user: h.get("x-slack-user"), userId: config.userId,
+      authenticated: auth.length === bearer.length && timingSafeEqual(auth, bearer),
+    }))
       return reply({ error: "Access denied" }, 403);
     try {
       const input = request.method === "POST" ? await request.json() : {};
@@ -49,8 +46,10 @@ holdSlackSocket({
   userId: config.userId,
   appToken: async () => config.appToken,
   onMessage: service.receive,
+  onConnected: service.recover,
   log: (line) => console.error(line),
 });
+if (config.recoveryToken) setInterval(service.recover, 60_000);
 async function drain() {
   try {
     await service.deliver();

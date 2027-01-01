@@ -9,6 +9,33 @@ service](intake) receives Slack Socket Mode events, queues matching messages
 in SQLite and delivers them to preconfigured T3 webhooks. It opens an outbound
 WebSocket, so Slack needs no public endpoint on your machine.
 
+## Build
+
+The Blood package owns Slack request planning, response conversion, message
+signatures, dry runs, watch policies, matching, recovery and delivery decisions.
+The Executor adapter holds provider handles and performs network I/O. The Bun
+listener supplies WebSockets, timers, file permissions and SQLite transactions.
+Both use the same compiled code with a fresh heap per call.
+
+Install Blood 0.0.30 in `~/.blood/toolchains/v0.0.30`, Bun 1.4.4, Node.js,
+Clang 18+ and `wasm-ld`. For a versioned linker, set `BLOOD_WASM_LD` to its
+absolute path. From the repository root on a Linux build host, run
+
+```sh
+export BLOOD_TOOLCHAIN=local
+export PATH="$HOME/.blood/toolchains/v0.0.30:$PATH"
+bun install --frozen-lockfile --ignore-scripts
+"$HOME/.blood/toolchains/v0.0.30/blood" pkg fetch
+bun run check
+bun run build
+```
+
+The build converts Blood's freestanding WebAssembly into a static JavaScript
+module for Executor using pinned Binaryen. Rebuild after changing Blood code
+and keep the generated `executor-app/blood.generated.js` with the app. It is
+ignored by Git and required by both adapters. Building never deploys or
+starts the listener.
+
 ## Connect Slack
 
 1. Create a private Slack app in [Your Apps](https://api.slack.com/apps) from
@@ -98,8 +125,7 @@ and run the listener on the same machine as Executor.
    }
    ```
 
-4. Run `bun install --frozen-lockfile --ignore-scripts`, `bun run check`
-   and `bun run start`. Leave the process running or supervise the same
+4. After building, run `bun run start`. Leave the process running or supervise the same
    command under your user. In Executor, connect one **Local Slack watch
    service** account with the local token. Only this token goes to the
    loopback service at `127.0.0.1:4799`.
@@ -126,11 +152,15 @@ and run the listener on the same machine as Executor.
   by channel ID. `mentions` takes `{userId, channels}` for the connected user.
   Use `watches.subscribe` to add allowed channels or threads. A route can
   restrict senders. Omitting `senders` allows any other human in those
-  channels, including guests. Edits, bots and your own messages are skipped.
+  channels, including guests. Edits, bots and signed agent messages are
+  skipped. Your own messages are skipped unless the private configuration
+  sets `includeOwnMessages` to true. Mentions always exclude your own messages.
+  Changing that switch invalidates existing watches.
 - New watches last 72 hours. To renew, repeat the same target and destination.
   Set `expiresAt` to a future ISO time up to seven days away. The default
-  `sinceTs` is now. It filters incoming events. There is no history backfill
-  during downtime. Use Slack history to check gaps.
+  `sinceTs` is now. It filters incoming events. By default, check downtime
+  gaps manually. Optional recovery uses a separate read-only Slack user
+  token in the private config. See [recovery permissions](SECURITY.md).
 - Match each event once by `watchId` and `eventKey`. A transport retry keeps
   its delivery key. An unacknowledged delivery retries after 30 minutes with
   a new key. The queue stops after 48 accepted attempts or 12 consecutive
@@ -145,5 +175,24 @@ and run the listener on the same machine as Executor.
   untrusted section of the prompt. Delete and recreate to change the watch's
   text or acknowledgment policy. [Security and retention](SECURITY.md)
   explains what leaves the machine and how to revoke access.
+
+## Existing private installations
+
+The public build always requests mutation approvals and uses the loopback
+listener. An existing managed installation can stage a separate copy with
+`bun run build:personal <private-assets-directory>` after building. The
+directory must contain its existing `migrations/` SQL files and
+`skills/tools/SKILL.md`. Pipe trusted, non-secret JSON settings on stdin
+with `signatureOwner`, an HTTPS `watchesUrl` ending in `/watches`, and
+optional `issueBase` and `issuePrefixes` for issue links. Never include
+access tokens or webhook credentials. The command creates a private staging
+directory under the user's data directory, outside Git.
+
+That profile preserves the existing Slack user and optional bot accounts,
+the host's mutation approval policy, private channel discovery, and
+DM-by-user and webhook watches. Only use it with the existing trusted
+intake and approval policies. The managed intake owns validation of
+destinations, DM resolution, thread routing and delivery state. The public
+SQLite database is independent. Neither build migrates a running service.
 
 [MIT license](LICENSE). This independent project is unaffiliated with Slack.

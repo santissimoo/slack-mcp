@@ -1,0 +1,210 @@
+namespace slack
+
+priv fn find_route(config: std.json.Value, dest: std.json.Value) -> std.json.Value {
+    let .List { items } = field(config, "routes") else { return .Null }
+    for route in items.view_of() {
+        if string(route, "threadId") == string(dest, "threadId") &&
+            string(route, "environmentId") == string(dest, "environmentId") {
+            return route.clone()
+        }
+    }
+    .Null
+}
+
+priv fn watch_scope(config: std.json.Value, route: std.json.Value) -> str {
+    let parts: Vec<std.json.Value> = [
+        field(config, "teamId"), field(config, "appId"), field(config, "userId"), field(route, "senders"),
+    ]
+    // Keep the original four-element scope for existing installations.
+    if flag(config, "includeOwnMessages") { parts.push(.Bool(true)) }
+    list(parts).encode()
+}
+
+priv fn allowed_channel(route: std.json.Value, channel: std.json.Value) -> bool {
+    let .List { items } = field(route, "channels") else { return false }
+    channel.is_str() && (items.view_of().any { c => c == channel })
+}
+
+priv fn permitted(config: std.json.Value, watch: std.json.Value) -> bool {
+    let route = find_route(config, field(watch, "t3Thread"))
+    if route.is_null() || string(watch, "taskId") != string(route, "taskId") ||
+        string(watch, "scope") != watch_scope(config, route) ||
+        (flag(watch, "includeMessageText") && !flag(route, "allowText")) { return false }
+    let .List { items } = field(watch, "filters") else { return false }
+    for f in items.view_of() {
+        if !allowed_channel(route, field(f, "channel")) { return false }
+    }
+    true
+}
+
+priv fn watch_filters(route: std.json.Value, channels: std.json.Value, threads: std.json.Value,
+    input: std.json.Value, data: std.json.Value) -> Vec<std.json.Value> fails { Refusal } {
+    require(channels.is_array() && threads.is_array() && channels.len() + threads.len() <= 50, "Up to 50 filters")?
+    let since = if field(input, "sinceTs").is_null() { string(data, "since") } else { string(input, "sinceTs") }
+    require(timestamp(since), "Use a Slack timestamp")?
+    let selected: Vec<std.json.Value> = []
+    for i in 0..(channels.len() + threads.len()) {
+        let thread = if i >= channels.len() { threads.at(i - channels.len()) ?? .Null } else { std.json.Value.Null }
+        let channel = if i < channels.len() {
+            channels.at(i) ?? .Null
+        } else {
+            require(thread.is_object(), "Object expected")?
+            require(timestamp(string(thread, "threadTs")), "Expected threadTs")?
+            field(thread, "channel")
+        }
+        require(allowed_channel(route, channel), "Channel outside the configured route")?
+        let f = std.json.object()
+        f.push("channel", channel)
+        if !thread.is_null() { f.push("threadTs", field(thread, "threadTs")) }
+        f.push("since", .Str(since.clone()))
+        selected.push(f.finish())
+    }
+    selected
+}
+
+priv fn watch_identity(dest: std.json.Value, kind: str, selected: Vec<std.json.Value>) -> str {
+    // Only mentions can have multiple initial targets. Sort those by channel, preserving duplicates.
+    let pairs: Vec<std.json.Value> = []
+    for f in selected {
+        pairs.push(list([field(f, "channel"), field(f, "threadTs")]))
+    }
+    pairs.sort_by_key { pair => (pair.at(0) ?? .Null).as_str() ?? "" }
+    list([field(dest, "threadId"), field(dest, "environmentId"), .Str(kind.clone()), list(pairs)]).encode()
+}
+
+priv fn watch_policy(input: std.json.Value, prior: std.json.Value) -> str fails { Refusal } {
+    let ack = has(input, "requireAck")
+    require(!ack || field(input, "requireAck").is_bool(), "Invalid requireAck")?
+    let policy = if !field(input, "ackPolicy").is_null() { string(input, "ackPolicy") }
+        else if ack && !flag(input, "requireAck") { "none" }
+        else if !prior.is_null() { string(prior, "ackPolicy") }
+        else { "manual" }
+    require(policy == "manual" || policy == "onReceipt" || policy == "onCompletion" || policy == "none", "Invalid policy")?
+    require(!ack || flag(input, "requireAck") == (policy != "none"), "Conflicting acknowledgment settings")?
+    policy
+}
+
+priv fn create_watch(data: std.json.Value, config: std.json.Value, watches: [std.json.Value],
+    input: std.json.Value) -> std.json.Value fails { Refusal } {
+    let dest = field(input, "t3Thread")
+    require(dest.is_object(), "Object expected")?
+    require(field(dest, "threadId").is_str() && field(dest, "environmentId").is_str(), "Missing T3 destination")?
+    let route = find_route(config, dest)
+    require(!route.is_null() && !has(input, "webhookUrl"), "Use a configured T3 route")?
+    let target = field(input, "target")
+    require(target.is_object(), "Object expected")?
+    let kind = string(input, "kind")
+    require(kind == "conversation" || kind == "dm" || kind == "thread" || kind == "mentions", "Unknown kind")?
+    if kind == "mentions" {
+        require(field(target, "userId") == field(config, "userId"), "Only mentions of the connected user")?
+    }
+    if kind == "dm" { require(string(target, "channel").starts_with("D"), "Resolve the DM first")? }
+    let channels = match kind {
+        "thread" => list([]),
+        "mentions" => field(target, "channels"),
+        _ => list([field(target, "channel")]),
+    }
+    let threads = if kind == "thread" { list([target.clone()]) } else { list([]) }
+    let selected = watch_filters(route, channels, threads, input, data)?
+    require(!selected.is_empty(), "Missing target")?
+    let identity = watch_identity(dest, kind, selected)
+    let prior = std.json.Value.Null
+    for w in watches {
+        if string(w, "identity") == identity {
+            prior = w.clone()
+            break
+        }
+    }
+    let created = prior.is_null()
+    if has(input, "idempotencyKey") {
+        let key = string(input, "idempotencyKey")
+        require(!key.is_empty() && std.text.utf16_count(key) <= 256, "Invalid idempotencyKey")?
+        for w in watches {
+            require(string(w, "idempotencyKey") != key || field(w, "id") == field(prior, "id"), "Key bound to another watch")?
+        }
+        let bound = string(prior, "idempotencyKey")
+        require(bound.is_empty() || bound == key, "Watch already has a different key")?
+    }
+    let policy = watch_policy(input, prior)?
+    let explicit_text = has(input, "includeMessageText")
+    require(!explicit_text || field(input, "includeMessageText").is_bool(), "Invalid text setting")?
+    let inline_text = if explicit_text { flag(input, "includeMessageText") } else { flag(prior, "includeMessageText") }
+    require(!inline_text || flag(route, "allowText"), "Route does not allow text")?
+    require(created || (policy == string(prior, "ackPolicy") && inline_text == flag(prior, "includeMessageText")),
+        "Delete and recreate to change text or policy")?
+    if has(input, "label") {
+        require(field(input, "label").is_str() && std.text.utf16_count(string(input, "label")) <= 120, "Invalid label")?
+    }
+    let now = number(data, "now")
+    let expiry = if has(input, "expiresAt") { number(data, "expiry") } else { now + 72 * 3600000 }
+    require(expiry > now && expiry <= now + 168 * 3600000, "Expiry must be within seven days")?
+
+    let thread = std.json.object()
+    thread.push("threadId", field(dest, "threadId"))
+    thread.push("environmentId", field(dest, "environmentId"))
+    let watch = std.json.object()
+    watch.push("id", if created { field(data, "id") } else { field(prior, "id") })
+    watch.push("t3Thread", thread.finish())
+    watch.push("taskId", field(route, "taskId"))
+    watch.push("scope", .Str(watch_scope(config, route)))
+    watch.push("identity", .Str(identity))
+    watch.push("kind", .Str(kind))
+    watch.push("filters", if created { list(selected) } else { field(prior, "filters") })
+    watch.push("ackPolicy", .Str(policy))
+    watch.push("includeMessageText", .Bool(inline_text))
+    watch.push("expiresAt", std.json.Value.from_u64(expiry))
+    for key in ["label", "idempotencyKey"] {
+        if has(input, key) { watch.push(key, field(input, key)) }
+        else if has(prior, key) { watch.push(key, field(prior, key)) }
+    }
+    let result = std.json.object()
+    result.push("watch", watch.finish())
+    result.push("created", .Bool(created))
+    result.finish()
+}
+
+priv fn subscribe_watch(data: std.json.Value, config: std.json.Value, watch: std.json.Value,
+    input: std.json.Value) -> std.json.Value fails { Refusal } {
+    let route = find_route(config, field(watch, "t3Thread"))
+    let channels = field(input, "channels")
+    let threads = field(input, "threads")
+    let additions = watch_filters(route, if channels.is_null() { list([]) } else { channels.clone() },
+        if threads.is_null() { list([]) } else { threads.clone() }, input, data)?
+    let .List { items } = field(watch, "filters") else { fail Refusal { message: "Missing or expired watch" } }
+    let filters = items.view_of().to_vec()
+    for f in additions {
+        let duplicate = filters.any { p =>
+            field(p, "channel") == field(f, "channel") && field(p, "threadTs") == field(f, "threadTs")
+        }
+        if !duplicate { filters.push(f.clone()) }
+    }
+    require(!additions.is_empty() && filters.len() <= 50, "Expected 1–50 filters total")?
+    let .Object { keys, values } = watch else { fail Refusal { message: "Missing or expired watch" } }
+    let updated = std.json.object()
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        if key == "filters" { updated.push(key, list(filters)) }
+        else { updated.push(key, values.get(i)) }
+    }
+    updated.finish()
+}
+
+pub fn lifecycle(op: str, data: std.json.Value) -> std.json.Value fails { Refusal } {
+    let config = field(data, "config")
+    let .List { items } = field(data, "watches") else { fail Refusal { message: "Expected watches" } }
+    if op == "active" {
+        let now = number(data, "now")
+        let ids: Vec<std.json.Value> = []
+        for w in items.view_of() {
+            if number(w, "expiresAt") > now && permitted(config, w) { ids.push(field(w, "id")) }
+        }
+        return list(ids)
+    }
+    let input = field(data, "input")
+    if op == "create" { return create_watch(data, config, items.view_of(), input)? }
+    require(op == "subscribe", "Unknown operation")?
+    for w in items.view_of() {
+        if field(w, "id") == field(data, "id") { return subscribe_watch(data, config, w, input)? }
+    }
+    fail Refusal { message: "Missing or expired watch" }
+}
